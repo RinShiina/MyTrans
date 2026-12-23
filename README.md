@@ -1,6 +1,6 @@
 # MyTrans
 
-[下载 v0.2](https://github.com/RinShiina/MyTrans/releases/tag/v0.2) · [与 v0.1 的差异及实测](research/development.md)
+[下载 v0.2.1](https://github.com/RinShiina/MyTrans/releases/tag/v0.2.1) · [与 v0.1 的差异及实测](research/development.md)
 
 在 Mac 菜单栏和 Android 分享面板之间收发文件、图片和文字。两台设备先用系统蓝牙配对，以后打开应用即可重连。无需账户、云端服务或共同的 Wi-Fi。
 

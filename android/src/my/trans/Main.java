@@ -16,7 +16,9 @@ import java.util.*;
 
 public class Main extends Activity {
   LinearLayout box;
-  TextView state, connectionHint, device, copy, send, files, enableReceiver;
+  TextView state, connectionHint, device, copy, send, files, enableReceiver, more;
+  private PopupMenu actions;
+  private MenuItem quickShare, nearby, stopReceiver;
   Session restoreTarget;
   boolean waiting, sizing;
   EditText field;
@@ -96,13 +98,13 @@ public class Main extends Activity {
     brand.setTextColor(ink);
     brand.setTypeface(Typeface.DEFAULT_BOLD);
     title.addView(brand, new LinearLayout.LayoutParams(0, -2, 1));
-    TextView more = new TextView(this);
+    more = new TextView(this);
     more.setText("•••");
     more.setTextSize(18);
     more.setTextColor(muted);
     more.setGravity(Gravity.CENTER);
     more.setContentDescription("更多");
-    more.setOnClickListener(this::more);
+    setupActions();
     title.addView(more, dp(48), dp(48));
     device = row("", 19, ink, 26);
     device.setOnClickListener(v -> choose());
@@ -179,32 +181,29 @@ public class Main extends Activity {
     requestPermissions(new String[] {Manifest.permission.NEARBY_WIFI_DEVICES}, 6);
   }
 
-  void more(View anchor) {
-    PopupMenu menu = new PopupMenu(this, anchor);
-    if (!items.isEmpty() && shareIntent().resolveActivity(getPackageManager()) != null) {
-      menu.getMenu().add("快速分享").setOnMenuItemClickListener(item -> {
-        try {
-          startActivity(shareIntent());
-        } catch (ActivityNotFoundException | SecurityException e) {
-          toast("无法打开快速分享");
-        }
-        return true;
-      });
-    }
-    if (needsNearby()) menu.getMenu().add("允许附近设备加速").setOnMenuItemClickListener(item -> {
+  private void setupActions() {
+    actions = new PopupMenu(this, more);
+    Menu menu = actions.getMenu();
+    quickShare = menu.add("快速分享").setVisible(false).setOnMenuItemClickListener(item -> {
+      try {
+        startActivity(shareIntent());
+      } catch (ActivityNotFoundException | SecurityException e) {
+        toast("无法打开快速分享");
+      }
+      return true;
+    });
+    nearby = menu.add("允许附近设备加速").setOnMenuItemClickListener(item -> {
       requestNearby();
       return true;
     });
-    menu.getMenu().add("选择电脑").setOnMenuItemClickListener(item -> {
-      choose();
-      return true;
-    });
-    if (Link.active && restoreTarget == null) menu.getMenu().add("停止后台接收").setOnMenuItemClickListener(item -> {
+    stopReceiver = menu.add("停止后台接收").setOnMenuItemClickListener(item -> {
+      Session session = Link.session;
+      if (session != null && session.temporary) return true;
       prefs.edit().putBoolean("paused", true).apply();
       stopService(new Intent(this, Link.class));
       return true;
     });
-    menu.show();
+    more.setOnClickListener(v -> actions.show());
   }
 
   void copyLast() {
@@ -231,7 +230,8 @@ public class Main extends Activity {
       } else append(i.getParcelableExtra(Intent.EXTRA_STREAM));
     }
     if (!items.isEmpty()) {
-      field.setVisibility(View.GONE);
+      // Probe the share target without reading every file provider on the UI thread.
+      quickShare.setVisible(shareTarget().setType("*/*").resolveActivity(getPackageManager()) != null);
       files.setBackground(null);
       files.setTextColor(muted);
       files.setText("取消选择");
@@ -252,8 +252,12 @@ public class Main extends Activity {
     return clip;
   }
 
+  private Intent shareTarget() {
+    return new Intent(items.size() == 1 ? Intent.ACTION_SEND : Intent.ACTION_SEND_MULTIPLE)
+        .setPackage(QUICK_SHARE);
+  }
+
   private Intent shareIntent() {
-    boolean single = items.size() == 1;
     String mime = null;
     try {
       for (Uri uri : items) {
@@ -267,13 +271,9 @@ public class Main extends Activity {
     } catch (RuntimeException e) {
       mime = "*/*";
     }
-    Intent share =
-        new Intent(single ? Intent.ACTION_SEND : Intent.ACTION_SEND_MULTIPLE)
-            .setPackage(QUICK_SHARE)
-            .setType(mime)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+    Intent share = shareTarget().setType(mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
     share.setClipData(selectedFiles());
-    if (single) share.putExtra(Intent.EXTRA_STREAM, items.get(0));
+    if (items.size() == 1) share.putExtra(Intent.EXTRA_STREAM, items.get(0));
     else share.putParcelableArrayListExtra(Intent.EXTRA_STREAM, new ArrayList<>(items));
     return share;
   }
@@ -320,8 +320,7 @@ public class Main extends Activity {
 
   void choose() {
     if (busy()) return;
-    waiting = false;
-    send.setEnabled(true);
+    cancelWait();
     if (!permitted()) {
       requestPermissions(
           Build.VERSION.SDK_INT >= 33
@@ -350,6 +349,10 @@ public class Main extends Activity {
                 return;
               }
               if (busy()) return;
+              if (j < devices.size() && devices.get(j).getAddress().equals(prefs.getString("peer", null))) {
+                if (!Link.active) start();
+                return;
+              }
               stopService(new Intent(this, Link.class));
               if (j != names.size() - 1) {
                 Link.last = "";
@@ -380,7 +383,7 @@ public class Main extends Activity {
       if (!DirectGroup.permitted(this)) toast("未开启临时加速，仍可用蓝牙直传");
       else if (Link.active)
         startService(new Intent(this, Link.class).setAction(Link.RECHECK));
-      drawConnection();
+      draw();
     } else if (permitted()) {
       prefs.edit().putBoolean("nearbyAsked", true).apply();
       choose();
@@ -437,6 +440,11 @@ public class Main extends Activity {
     boolean temporary = session != null && session.temporary;
     boolean sending = session != null && (session.queued || session.sending);
     restoreTarget = temporary ? session : null;
+    nearby.setVisible(prefs.contains("peer") && needsNearby());
+    stopReceiver.setVisible(Link.active);
+    boolean showMore = !temporary && actions.getMenu().hasVisibleItems();
+    if (!showMore) actions.dismiss();
+    more.setVisibility(showMore ? View.VISIBLE : View.GONE);
     send.setText(temporary ? "停止传输并恢复网络"
         : items.isEmpty() ? "发送文字" : "发送 " + items.size() + " 个文件");
     send.setEnabled(temporary || (!waiting && !sizing && !sending));
@@ -445,9 +453,7 @@ public class Main extends Activity {
     files.setVisibility(temporary ? View.GONE : View.VISIBLE);
     enableReceiver.setVisibility(!Link.active && prefs.contains("peer") ? View.VISIBLE : View.GONE);
     if (waiting && Link.mode != Link.Mode.OFFLINE && !temporary && !sending) {
-      waiting = false;
-      send.setEnabled(true);
-      send.setAlpha(1f);
+      cancelWait();
       send.post(
           () -> {
             if (hasWindowFocus()) submit();
@@ -464,11 +470,26 @@ public class Main extends Activity {
   }
 
   public void onPause() {
-    waiting = false;
-    send.setEnabled(true);
+    cancelWait();
+    actions.dismiss();
     Link.refresh = null;
     super.onPause();
   }
+
+  private void cancelWait() {
+    if (!waiting) return;
+    waiting = false;
+    send.removeCallbacks(connectTimeout);
+    send.setEnabled(true);
+    send.setAlpha(1f);
+  }
+
+  private final Runnable connectTimeout = () -> {
+    if (!waiting) return;
+    waiting = false;
+    draw();
+    state.setText("未连上，请检查电脑端");
+  };
 
   void submit() {
     if (!prefs.contains("peer") || !permitted()) {
@@ -480,15 +501,7 @@ public class Main extends Activity {
       waiting = true;
       send.setEnabled(false);
       state.setText("正在连接…");
-      send.postDelayed(
-          () -> {
-            if (waiting) {
-              waiting = false;
-              send.setEnabled(true);
-              state.setText("未连上，请检查电脑端");
-            }
-          },
-          20000);
+      send.postDelayed(connectTimeout, 20000);
       return;
     }
     Session session = Link.session;

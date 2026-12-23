@@ -36,7 +36,7 @@ struct Panel: View {
         VStack(alignment: .leading, spacing: 3) {
           Menu {
             ForEach(m.devices, id: \.addressString) { d in
-              Button(d.name ?? d.addressString) { m.choose(d) }
+              Button(d.name ?? d.addressString) { m.choose(d) }.disabled(m.isPeer(d))
             }
             Divider()
             Button("打开蓝牙设置") {
@@ -67,7 +67,9 @@ struct Panel: View {
               m.state = "续传已取消"
             }
           }
-          Button("重新连接") { m.reconnect() }.disabled(m.switching || m.transfer?.busy == true)
+          if m.address != nil {
+            Button("重新连接") { m.reconnect() }.disabled(m.switching || m.transfer?.busy == true)
+          }
           if !m.selection.isEmpty {
             Button("通过隔空投送发送…") { m.systemShare() }.disabled(m.switching)
           }
@@ -162,18 +164,9 @@ struct Panel: View {
           .padding(10).background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
         }.buttonStyle(.plain).help("复制收到的文字")
       }
-      if m.connected && !m.switching {
-        HStack {
-          Text(m.state == "已连接" ? "拖文件到菜单栏图标 · ⌃⌥V 发剪贴板" : m.state).font(.caption).foregroundStyle(
-            .secondary
-          ).lineLimit(1)
-          Spacer()
-          Button {
-            m.folder()
-          } label: {
-            Image(systemName: "tray")
-          }.buttonStyle(.plain).help("接收目录")
-        }
+      if m.connected && !m.switching && (m.selection.isEmpty || m.state != "已连接") {
+        Text(m.state == "已连接" ? "拖文件到菜单栏图标 · ⌃⌥V 发剪贴板" : m.state)
+          .font(.caption).foregroundStyle(.secondary).lineLimit(1)
       }
     }.padding(18).frame(width: 328).onDisappear { m.showConnection = false }
   }
@@ -216,7 +209,9 @@ final class Delegate: NSObject, NSApplicationDelegate {
       later(2) { if self.serial == n { b.image = self.icon } }
     }
     m.open = { [weak self] in self?.present() }
-    panel.contentViewController = NSHostingController(rootView: Panel(m: m))
+    let host = NSHostingController(rootView: Panel(m: m))
+    host.sizingOptions = [.preferredContentSize]
+    panel.contentViewController = host
     panel.behavior = .transient
     panel.animates = false
     NSApp.servicesProvider = self
@@ -282,7 +277,10 @@ final class Delegate: NSObject, NSApplicationDelegate {
     m.retryAfter = .distantPast
     m.tick()
     NSApp.activate(ignoringOtherApps: true)
-    if let b = item.button, !panel.isShown {
+    if let b = item.button, !panel.isShown, let view = panel.contentViewController?.view {
+      // Anchor using the current SwiftUI layout, before AppKit positions the popover.
+      view.layoutSubtreeIfNeeded()
+      panel.contentSize = view.fittingSize
       panel.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
     }
     panel.contentViewController?.view.window?.makeKey()

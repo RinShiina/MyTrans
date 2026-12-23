@@ -37,7 +37,7 @@ extension Model {
     if canAccelerate && Direct.eligibility() == "idle" {
       startTemporary(files, allowSwitch: false)
     } else {
-      state = "已选 \(files.count) 项"
+      if transfer?.busy != true { state = "已连接" }
       open?()
     }
   }

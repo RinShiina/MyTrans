@@ -2,6 +2,7 @@ import AppKit
 import CoreWLAN
 import CryptoKit
 import IOBluetooth
+import SystemConfiguration
 
 // Standalone probe. The production app never associates with a different network.
 let args = CommandLine.arguments
@@ -50,6 +51,7 @@ let incoming = ProcessInfo.processInfo.environment["BT_INIT"] == "phone" ? Incom
 var reverse: Reverse?
 var fast: Fast?
 var linkLocal: Fast?
+var direct = DirectState()
 var peerLink: Fast?
 var selected = false
 var fallback = false
@@ -146,6 +148,18 @@ func checksum(_ payload: Data) -> Data {
 }
 let largeDigest = checksum(block)
 let smallDigest = tune ? checksum(small) : Data()
+
+// A privacy-masked SSID can be nil on a live network. Only consider the
+// adapter idle if both the Wi-Fi radio and the system link report it idle.
+func directEligibility() -> String {
+  guard let name = wifi.interfaceName else { return "unknown" }
+  let key = SCDynamicStoreKeyCreateNetworkInterfaceEntity(nil, kSCDynamicStoreDomainState,
+    name as CFString, kSCEntNetLink)
+  let state = SCDynamicStoreCopyValue(nil, key) as? [String: Any]
+  return DirectState.eligibility(power: wifi.powerOn(), inUse: wifi.interfaceMode() != .none,
+    hasChannel: wifi.wlanChannel() != nil, active: state?[kSCPropNetLinkActive as String] as? Bool)
+}
+
 func keepNetwork() {
   guard !done && !selected && !fallback else { return }
   fallback = true
@@ -158,6 +172,7 @@ func keepNetwork() {
   fast?.close()
   linkLocal?.close()
   peerLink?.close()
+  if auto { log("Direct preflight (observation only): " + directEligibility()) }
   log("Existing network unreachable, keeping Wi-Fi and using Bluetooth")
   fallbackSample = block.prefix(32768)
   bt.send(17, fallbackSample)
@@ -238,6 +253,14 @@ func transfer(_ link: Fast, via route: Candidate = .primary) {
   link.start()
 }
 
+// The scoped address and the association callback may arrive in either order.
+// Both events reach the main queue, and only the second one starts the socket.
+func tryScoped() {
+  guard join && !done && !selected, let peer = linkLocal, direct.beginIPv6() else { return }
+  log("Trying scoped IPv6 before DHCP")
+  transfer(peer, via: .local)
+}
+
 // Use the exact generated name if CoreWLAN masks the scan result for this client.
 // networksetup supports "-" for reading a password from stdin. Never log its output.
 @Sendable func associateByName(_ group: Credentials) throws -> Bool {
@@ -289,9 +312,14 @@ func scan(_ group: Credentials) {
   do {
     let t = now()
     var match: CWNetwork?
-    let preflight = !join || ProcessInfo.processInfo.environment["PREFLIGHT"] != "0"
-    for _ in 0..<(preflight ? (join ? 1 : 3) : 0) {
+    let preflight = ProcessInfo.processInfo.environment["PREFLIGHT"] != "0"
+    for _ in 0..<(join ? (preflight ? 1 : 0) : 3) {
       let networks = try wifi.scanForNetworks(withSSID: Data(group.ssid.utf8))
+      if join {
+        // Cache warm-up only. Never use a redacted scan result for association.
+        log(String(format: "Directed scan in %.2fs, results %d", now() - t, networks.count))
+        break
+      }
       let exact = networks.filter { $0.ssidData == Data(group.ssid.utf8) }
       if exact.count == 1 { match = exact.first; break }
       // On some Macs CoreWLAN conceals SSID bytes even on directed scans.
@@ -334,27 +362,23 @@ func scan(_ group: Credentials) {
       return true
     }
     guard allowed else { return }
-    let joined = now()
+    let joinStart = now()
     // Use only the fresh group name and secret received over paired Bluetooth.
     // The scan warms the cache. Never join the first anonymous scan result.
     if try !associateByName(group) {
       log("First join failed, retrying the same ephemeral group once")
       Thread.sleep(forTimeInterval: 0.25)
-      guard DispatchQueue.main.sync(execute: { !done }), now() - joined < 5,
+      guard DispatchQueue.main.sync(execute: { !done }), now() - joinStart < 5,
         try associateByName(group) else {
         DispatchQueue.main.async { stop("Could not associate with temporary group") }
         return
       }
     }
-    log(String(format: "Join request returned in %.2fs", now() - joined))
+    log(String(format: "Join request returned in %.2fs", now() - joinStart))
     log("Wi-Fi after join: " + radio(wifi.wlanChannel()))
     DispatchQueue.main.async {
-      later(0.18) {
-        if let peer = linkLocal, !done && !selected {
-          log("Trying scoped IPv6 before DHCP")
-          transfer(peer, via: .local)
-        }
-      }
+      direct.associated = true
+      tryScoped()
     }
     let deadline = now() + 5
     while now() < deadline && !hasLease(group.offer) { Thread.sleep(forTimeInterval: 0.1) }
@@ -397,6 +421,7 @@ bt.onReady = { _ in
   } else if existing {
     bt.send(safe ? 16 : (lan6 ? 14 : 13), Data())
   } else {
+    if join { log("Direct preflight (explicit join): " + directEligibility()) }
     // Non-DFS 5 GHz primary channels where this Mac supports 80 MHz.
     let wide = (wifi.supportedWLANChannels() ?? []).filter {
       $0.channelBand.rawValue == 2 && $0.channelWidth.rawValue >= 3
@@ -438,9 +463,10 @@ bt.onFrame = { type, data in
     return
   }
   if !existing && type == 14 && fast != nil {
-    if !selected && ProcessInfo.processInfo.environment["IPV4_ONLY"] != "1" {
+    if !selected && linkLocal == nil && ProcessInfo.processInfo.environment["IPV4_ONLY"] != "1" {
       linkLocal = Fast(data, linkLocalInterface: wifi.interfaceName)
       if linkLocal != nil { log("Scoped IPv6 available") }
+      tryScoped()
     }
     return
   }

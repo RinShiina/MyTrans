@@ -27,3 +27,22 @@ for v4 in [1, 39] {
 }
 precondition(Offers(offer(51) + offer(39) + offer(51)) == nil)
 print("All 8 offer combinations, truncation and invalid candidates verified")
+
+for power in [true, false] {
+  for used in [true, false] {
+    for channel in [true, false] {
+      for active in [true, false, nil] as [Bool?] {
+        let result = DirectState.eligibility(power: power, inUse: used, hasChannel: channel, active: active)
+        precondition((result == "idle") == (power && !used && !channel && active == false))
+      }
+    }
+  }
+}
+for addressFirst in [true, false] {
+  var direct = DirectState()
+  if addressFirst { precondition(!direct.beginIPv6()) }
+  direct.associated = true
+  precondition(direct.beginIPv6())
+  precondition(!direct.beginIPv6())
+}
+print("Wi-Fi eligibility and both IPv6 event orders verified")

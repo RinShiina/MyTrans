@@ -11,8 +11,10 @@ import android.util.Base64;
 import java.io.IOException;
 import java.net.*;
 import android.net.*;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -183,8 +185,10 @@ public class Runner extends Instrumentation {
             stage = "initialize";
             manager = getTargetContext().getSystemService(WifiP2pManager.class);
             channel = manager.initialize(getTargetContext(), Looper.getMainLooper(), null);
-            try (WifiP2pManager.Channel owned = channel) {
+            try (WifiP2pManager.Channel owned = channel;
+                 PeerExperiment monitor = new PeerExperiment(getTargetContext(), report)) {
               if (owned == null) throw new IOException();
+              monitor.start(getTargetContext(), "group");
               runGroup(control, request);
             }
             code = 0;
@@ -281,6 +285,36 @@ public class Runner extends Instrumentation {
     return new byte[] {1};
   }
 
+  // getUsableChannels requires WifiScanner.WIFI_BAND_5_GHZ_WITH_DFS (6).
+  // WifiScanner isn't in the public SDK. ScanResult.WIFI_BAND_5_GHZ (2)
+  // is correct only for converting channel numbers to frequencies below.
+  static final int BAND_5_WITH_DFS = 6;
+
+  List<Integer> commonFrequencies(WifiManager wm, byte[] candidates) {
+    HashSet<Integer> usable = new HashSet<>();
+    for (WifiAvailableChannel ch : wm.getUsableChannels(
+        BAND_5_WITH_DFS, WifiAvailableChannel.OP_MODE_WIFI_DIRECT_GO))
+      usable.add(ch.getFrequencyMhz());
+    List<Integer> common = new ArrayList<>();
+    for (byte candidate : candidates) {
+      int f = ScanResult.convertChannelToFrequencyMhzIfSupported(
+          candidate & 255, ScanResult.WIFI_BAND_5_GHZ);
+      if (f > 0 && usable.contains(f)) common.add(f);
+    }
+    return common;
+  }
+
+  void reportChannels(byte[] candidates) {
+    if (Build.VERSION.SDK_INT < 34) return;
+    WifiManager wm = getTargetContext().getSystemService(WifiManager.class);
+    report.putBoolean("staAp", wm.isStaApConcurrencySupported());
+    try {
+      report.putString("wideCandidatesMHz", commonFrequencies(wm, candidates).toString());
+    } catch (RuntimeException e) {
+      report.putString("wideCandidatesMHz", e.getClass().getSimpleName());
+    }
+  }
+
   // Never detach an existing Wi-Fi client to get a wider channel. The peer
   // shortlist is not authority to use a frequency. Android makes that decision.
   int preferredFrequency(byte[] candidates) {
@@ -297,21 +331,10 @@ public class Runner extends Instrumentation {
       if (!wm.is5GHzBandSupported()) return 0;
       report.putString("policy", "system-5GHz");
       if (Build.VERSION.SDK_INT < 34) return 0;
-      HashSet<Integer> usable = new HashSet<>();
-      try {
-        for (WifiAvailableChannel ch : wm.getUsableChannels(
-            ScanResult.WIFI_BAND_5_GHZ, WifiAvailableChannel.OP_MODE_WIFI_DIRECT_GO))
-          usable.add(ch.getFrequencyMhz());
-      } catch (UnsupportedOperationException | SecurityException e) {
-        return 0;
-      }
-      for (byte candidate : candidates) {
-        int channel = candidate & 255;
-        int freq = ScanResult.convertChannelToFrequencyMhzIfSupported(channel, ScanResult.WIFI_BAND_5_GHZ);
-        if (freq > 0 && usable.contains(freq)) {
-          report.putString("policy", "mutual-wide");
-          return freq;
-        }
+      List<Integer> common = commonFrequencies(wm, candidates);
+      if (!common.isEmpty()) {
+        report.putString("policy", "mutual-wide");
+        return common.get(0);
       }
     } catch (RuntimeException ignored) {
       // Unsupported channel query. Fall back to normal group creation.
@@ -322,6 +345,7 @@ public class Runner extends Instrumentation {
   void runGroup(Wire control, byte[] candidates) throws Exception {
     stage = "preflight";
     if (group() != null || info().groupFormed) throw new IOException();
+    if ("true".equals(args.getString("survey"))) reportChannels(candidates);
     String suffix = UUID.randomUUID().toString().substring(0, 8);
     String name = "DIRECT-" + suffix.substring(0, 2) + "-MyTrans-" + suffix;
     byte[] secret = new byte[16];

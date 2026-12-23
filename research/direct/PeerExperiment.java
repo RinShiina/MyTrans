@@ -41,10 +41,12 @@ final class PeerExperiment implements AutoCloseable {
     watching = true;
     result.putString("policy", policy);
     try {
-      original.get(1, TimeUnit.SECONDS);
+      original.get("group".equals(policy) ? 75 : 1000, TimeUnit.MILLISECONDS);
     } catch (TimeoutException e) {
       // A passive test can also run outside the coverage of a saved network.
       if ("hold".equals(policy)) throw e;
+      // A later reconnection must not count as preserving the original station.
+      if ("group".equals(policy)) original.complete(null);
     }
     WifiManager wm = ctx.getSystemService(WifiManager.class);
     result.putBoolean("dualStaLocalOnly", wm.isStaConcurrencyForLocalOnlyConnectionsSupported());

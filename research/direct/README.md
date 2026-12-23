@@ -81,6 +81,25 @@
 
 最后两轮模拟手机 Wi-Fi 已开启且未接入路由器的场景。实验程序不会自动断开手机原有网络。各轮射频条件和参数不同，样本不足以推断日常稳定速度。约每 250 ms 比较 Mac 默认接口、网关和本机 IPv4，三项均恢复到原值后记录离开时长，包含数据传输时间。该检查不能证明外网会话连续。
 
+### Wi-Fi Direct 建连分段和共存复测
+
+手机保持连接 165 信道，系统在同信道建组。每向传输 32 MiB，四次均通过双向校验。时间单位为秒，建连从 Mac 探针启动计至加密握手完成，包含蓝牙和表中各阶段。建组计时来自手机。跳过预扫描时，加入命令仍可能在内部扫描。
+
+| 方案 | 蓝牙就绪 | 手机建组 | Mac 预扫描 | 加入命令 | 建连总计 | Mac 离开原网络 |
+|---|---:|---:|---:|---:|---:|---:|
+| 原版，含匿名结果的对照扫描 | 0.18 | 0.30 | 1.69 | 1.45 | 3.93 | 9.86 |
+| 原版，跳过预扫描 | 0.69 | 0.28 | 0 | 2.86 | 4.29 | 10.75 |
+| 单次定向扫描，事件触发 IPv6 | 0.62 | 0.28 | 1.99 | 1.51 | 4.70 | 9.62 |
+| 同上，手机刚重连原网络 | 0.51 | 0.30 | 1.48 | 1.42 | 4.12 | 10.20 |
+
+这批样本中耗时主要集中在 Mac 的扫描和关联。改动消除了固定 180 毫秒等待，也允许关联完成后才到达的 IPv6 地址立即触发连接。总时间尚未表现出稳定改善。后两轮手机原 Wi-Fi 的网络回调未报告丢失，Mac 发出 16.80、15.63 MiB/s，手机发出 16.36、14.71 MiB/s。最后一轮手机在启动探针前已自动重连，不能用它验证无路由器场景。
+
+修正了 [Android 可用信道查询](https://developer.android.com/reference/android/net/wifi/WifiManager#getUsableChannels(int,int))。查询 5 GHz 时必须包含 DFS，旧参数只适合转换信道号。查询后再与 Mac 支持的非 DFS 宽信道候选求交集。实测从查询失败变为返回 5745、5765、5785、5805 MHz。手机已接入 Wi-Fi 时仍默认由系统选频，显式指定频率只用于对照。
+
+- 指定 5805 MHz 时，手机建组成功，Mac 三次扫描都未发现该组。
+- 指定 5745 MHz 时，Mac 发现并加入了 80 MHz 组，5.06 秒完成握手，随后上传超时。手机原 Wi-Fi 仍存在，Mac 原路径离开 12.27 秒后恢复。候选可用仅表示允许尝试。
+- 本次 CoreWLAN 仍只列出一个普通 Wi-Fi 接口。Mac 连接着网络时，SSID 和 BSSID 均受系统隐藏。`--auto` 回退前用工作模式、信道和系统链路状态判断网卡占用，实测报告 `Wi-Fi in use` 并完成蓝牙校验。此判断仅记录结果，不会触发切网。缺少链路状态时不得推断网卡空闲。
+
 ### 其他结果与限制
 
 - 手机仍连路由器时，多次跨信道建组出现关联失败、DHCP 延迟或上传超时。早期一次失败后原路径约 47 秒才恢复。加入超时保护后，另两次跨信道上传失败的离开时间为 15.71 和 16.48 秒。试用 2.4 GHz 也遇到扫描失败和上传超时。能看到 80 MHz 网络不保证连接或吞吐。
@@ -152,7 +171,7 @@ PHONE_IF=mosey0 WIFI_POLICY=scan-visible python3 research/direct/observe.py --pe
 ```sh
 python3 research/direct/observe.py --auto
 BT_INIT=phone PHONE_IF=mosey0 MAC_IF=awdl0 python3 research/direct/observe.py --auto
-swiftc -swift-version 5 research/direct/Offers.swift research/direct/tests/main.swift -o .build/direct/offers
+swiftc -swift-version 5 research/direct/{Offers,DirectState,tests/main}.swift -o .build/direct/offers
 .build/direct/offers
 ```
 
@@ -163,6 +182,7 @@ swiftc -swift-version 5 research/direct/Offers.swift research/direct/tests/main.
 - `BAND=auto` 默认自适应。可显式指定 5 或 2，或用 `FREQ` 选择当地系统允许的 MHz 频率。显式设置仅用于对照。
 - `WINDOW=4` 控制 Mac 在途帧数，范围 1 至 16。`TUNE=1` 运行上表的正反序对照。
 - `IPV4_ONLY=1` 在临时组禁用 IPv6 尝试。`PREFLIGHT=0` 跳过加入前的定向扫描。
+- `--scan` 和 `--interfaces` 会报告双方共同候选 `wideCandidatesMHz`。建组时记录手机原 Wi-Fi 的存续情况，`originalWifi=unobserved` 表示建组前没有及时观察到原网络。
 - `swiftc -swift-version 5 mac/Transport.swift mac/USB.swift tests/offer/main.swift -o .build/offer-test && .build/offer-test` 离线检查地址、端口和接口限定。
 
 完成后在两端核实网络恢复。

@@ -18,6 +18,9 @@ if [[ "$mode" == --auto ]]; then export PHONE_IF=${PHONE_IF:-mosey0}; fi
 [[ ${PHONE_IF:-none} =~ ^[a-zA-Z][a-zA-Z0-9_]{0,14}$ ]] || exit 2
 if [[ "$mode" == --peer && -z ${PHONE_IF:-} ]]; then exit 2; fi
 [[ ${BT_INIT:-mac} =~ ^(mac|phone)$ ]] || exit 2
+[[ ${PREFLIGHT:-1} =~ ^(0|1)$ ]] || exit 2
+survey=false
+if [[ "$mode" == --scan || "$mode" == --interfaces ]]; then survey=true; fi
 id=$("$probe" --identity)
 peer=$(defaults read local.mytrans.desktop peer)
 report=$(mktemp)
@@ -25,7 +28,7 @@ trap 'rm -f "$report"' EXIT
 phone() {
     "$adb" -d shell am instrument -w --user 0 -e peer "$id" -e initiator "${BT_INIT:-mac}" \
         -e policy "${WIFI_POLICY:-observe}" -e peerInterface "${PHONE_IF:-none}" \
-        -e frequency "${FREQ:-0}" -e band "${BAND:-auto}" my.trans.direct/.Runner >"$report"
+        -e survey "$survey" -e frequency "${FREQ:-0}" -e band "${BAND:-auto}" my.trans.direct/.Runner >"$report"
 }
 status=0
 if [[ ${BT_INIT:-mac} == phone ]]; then

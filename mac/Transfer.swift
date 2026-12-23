@@ -15,7 +15,6 @@ enum Item {
 }
 let inbox = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
   "Downloads/MyTrans", isDirectory: true)
-private let maxDeltaSize: Int64 = 1 << 30
 private let receiptAttribute = "local.mytrans.received"
 private let maxText = 512 * 1024
 
@@ -29,11 +28,11 @@ private final class Incoming {
   var out: FileHandle?
   var old: FileHandle?
   var preparing = false
-  func existingManifest() -> Data {
-    guard let dest, size >= 1_048_576 && size <= maxDeltaSize else { return Data() }
+  func existingManifest(cancelled: () -> Bool) -> Data {
+    guard let dest, size >= 1_048_576 && size <= Delta.maxSize else { return Data() }
     if let partialKey, let tmp,
       let (file, length) = store.previous(key: partialKey, excluding: tmp, size: size),
-      let list = try? Delta.manifest(file, size: length)
+      let list = try? Delta.manifest(file, size: length, total: size, cancelled: cancelled)
     {
       old = file
       return list
@@ -43,9 +42,9 @@ private final class Incoming {
     let f = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     var info = stat()
     guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-      info.st_size > 0 && info.st_size <= maxDeltaSize,
+      info.st_size > 0,
       fgetxattr(fd, receiptAttribute, nil, 0, 0, 0) == 1,
-      let list = try? Delta.manifest(f, size: info.st_size)
+      let list = try? Delta.manifest(f, size: min(info.st_size, size), total: size, cancelled: cancelled)
     else { return Data() }
     old = f
     return list
@@ -53,8 +52,9 @@ private final class Incoming {
   func reuse(_ b: Data) throws {
     guard b.count == 4 else { throw Fault.protocolError }
     let length = b.reduce(0) { $0 * 256 + Int($1) }
-    guard let old, count % Int64(Delta.blockSize) == 0,
-      length > 0, length == min(Delta.blockSize, Int(size - count))
+    let block = Delta.blockFor(size)
+    guard let old, count % Int64(block) == 0,
+      length > 0, length == min(block, Int(size - count))
     else { throw Fault.protocolError }
     try old.seek(toOffset: UInt64(count))
     guard let data = try old.read(upToCount: length), data.count == length else {
@@ -70,7 +70,7 @@ private final class Incoming {
   init(_ isText: Bool, _ b: Data, peer: String?) throws {
     guard (8...1024).contains(b.count) else { throw Fault.protocolError }
     size = Int64(bitPattern: b.prefix(8).reduce(UInt64(0)) { $0 << 8 | UInt64($1) })
-    guard size >= -1 else { throw Fault.protocolError }
+    guard size >= -1, !isText || size <= maxText else { throw Fault.protocolError }
     if !isText {
       let fm = FileManager.default
       try fm.createDirectory(at: inbox, withIntermediateDirectories: true)
@@ -81,7 +81,7 @@ private final class Incoming {
       ).joined(separator: "_")
       if name.hasPrefix(".") || name.isEmpty { name = "MyTrans" + name }
       dest = inbox.appendingPathComponent(name)
-      if let peer, !peer.isEmpty, (1_048_576...maxDeltaSize).contains(size) {
+      if let peer, !peer.isEmpty, (1_048_576...Delta.maxSize).contains(size) {
         store.prune()
         let key = store.key(peer: peer, header: b)
         if let (url, handle) = try? store.start(key: key) {
@@ -139,7 +139,7 @@ private final class Incoming {
   deinit {
     try? out?.close()
     guard let tmp else { return }
-    if partialKey == nil || invalid || count < PartialStore.block {
+    if partialKey == nil || invalid || count < Int64(Delta.blockFor(size)) {
       try? FileManager.default.removeItem(at: tmp)
     } else {
       store.prune()
@@ -171,6 +171,8 @@ final class Transfer {
   var status: (String) -> Void = { _ in }
   var received: (Item) -> Void = { _ in }
   var sent: (() -> Void)?
+  var failed: (() -> Void)?
+  private var maxDeltaSize: Int64 { link.largeEnabled ? Delta.maxSize : Delta.legacyMax }
   private var current: Incoming?
   private var batch = [Item]()
   private var file: FileHandle?
@@ -199,6 +201,10 @@ final class Transfer {
   private var outstanding = 0
   private var lastUpdate = Date.distantPast
   var busy: Bool { !batch.isEmpty || current != nil }
+  var waitingOnDisk: Bool {
+    if let current, current.preparing, current.size > Delta.legacyMax { return true }
+    return total > Delta.legacyMax && (manifestID != nil || waitID != nil)
+  }
   init(_ t: Transport) {
     link = t
     t.onFrame = { [weak self] type, b in
@@ -247,6 +253,7 @@ final class Transfer {
       if file != nil && link.deltaEnabled && (1_048_576...maxDeltaSize).contains(total) {
         let id = UUID()
         manifestID = id
+        if total > Delta.legacyMax { status("正在核对已有内容") }
         link.send(7, header)
         later(45) { [weak self] in
           if self?.manifestID == id { self?.link.end("未收到分块清单") }
@@ -257,6 +264,7 @@ final class Transfer {
     } catch {
       batch.removeAll()
       status("请选普通文件或 512 KB 以内的文字")
+      failed?()
     }
   }
   private func chunk() {
@@ -268,8 +276,13 @@ final class Transfer {
         memory = Data()
         let id = UUID()
         waitID = id
+        if reused > Delta.legacyMax { status("正在等待对方保存") }
         link.send(4, Data(hash.finalize()))
-        later(45) { [weak self] in if self?.waitID == id { self?.link.end("未收到确认，请检查手机") } }
+        // A compact reference may still require the receiver to copy GiBs on disk.
+        let wait = 45 + max(0, reused - Delta.legacyMax) / (64 << 20)
+        later(Double(wait)) { [weak self] in
+          if self?.waitID == id { self?.link.end("未收到确认，请检查手机") }
+        }
         return
       }
       let depth = link.fast == nil ? 1 : window
@@ -280,12 +293,12 @@ final class Transfer {
         if let file {
           if !manifest.isEmpty {
             if remaining.isEmpty {
-              let size = min(Int(total - n), Delta.blockSize)
+              let size = min(Int(total - n), Delta.blockFor(total))
               guard let raw = try file.read(upToCount: size), raw.count == size else {
                 throw Fault.protocolError
               }
               remaining = raw
-              reference = Delta.matches(manifest, offset: n, data: raw)
+              reference = Delta.matches(manifest, offset: n, data: raw, total: total)
             }
             let take = reference ? remaining.count : min(remaining.count, len)
             data = Data(remaining.prefix(take))
@@ -326,11 +339,15 @@ final class Transfer {
       guard current == nil, type != 7 || link.deltaEnabled else { throw Fault.protocolError }
       let incoming = try Incoming(
         type == 2, data, peer: type == 7 ? link.device.addressString : nil)
+      if type == 7 && !(1_048_576...maxDeltaSize).contains(incoming.size) {
+        throw Fault.protocolError
+      }
       current = incoming
       if type == 7 {
         incoming.preparing = true
+        if incoming.size > Delta.legacyMax { status("正在核对已有内容") }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-          let list = incoming.existingManifest()
+          let list = incoming.existingManifest { self == nil }
           DispatchQueue.main.async { [weak self] in
             guard let self, self.current === incoming else { return }
             incoming.preparing = false
@@ -339,7 +356,7 @@ final class Transfer {
         }
       }
     case 8:
-      guard manifestID != nil, data.count <= 131072, data.count % 32 == 0 else {
+      guard manifestID != nil, data.count <= Delta.maxManifest, data.count % 32 == 0 else {
         throw Fault.protocolError
       }
       manifestID = nil
@@ -361,7 +378,7 @@ final class Transfer {
       received(item)
       link.send(5, Data())
     case 5:
-      guard waitID != nil, !batch.isEmpty else { throw Fault.protocolError }
+      guard waitID != nil, !batch.isEmpty, data.isEmpty else { throw Fault.protocolError }
       waitID = nil
       batch.removeFirst()
       retried = false

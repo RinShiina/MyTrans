@@ -16,8 +16,9 @@ import java.util.*;
 
 public class Main extends Activity {
   LinearLayout box;
-  TextView state, connectionHint, device, copy, send, files, stop;
-  boolean triedSystem, waiting;
+  TextView state, connectionHint, device, copy, send, files, enableReceiver;
+  Session restoreTarget;
+  boolean waiting, sizing;
   EditText field;
   SharedPreferences prefs;
   boolean sharing;
@@ -86,7 +87,23 @@ public class Main extends Activity {
     box.setPadding(dp(26), dp(20), dp(26), dp(24));
     scroll.addView(box);
     setContentView(scroll);
-    row("MyTrans", 32, ink, 12).setTypeface(Typeface.DEFAULT_BOLD);
+    LinearLayout title = new LinearLayout(this);
+    title.setGravity(Gravity.CENTER_VERTICAL);
+    add(title, 8);
+    TextView brand = new TextView(this);
+    brand.setText("MyTrans");
+    brand.setTextSize(32);
+    brand.setTextColor(ink);
+    brand.setTypeface(Typeface.DEFAULT_BOLD);
+    title.addView(brand, new LinearLayout.LayoutParams(0, -2, 1));
+    TextView more = new TextView(this);
+    more.setText("•••");
+    more.setTextSize(18);
+    more.setTextColor(muted);
+    more.setGravity(Gravity.CENTER);
+    more.setContentDescription("更多");
+    more.setOnClickListener(this::more);
+    title.addView(more, dp(48), dp(48));
     device = row("", 19, ink, 26);
     device.setOnClickListener(v -> choose());
     device.setPadding(0, dp(8), 0, dp(8));
@@ -111,7 +128,12 @@ public class Main extends Activity {
     field.setBackground(shape(soft));
     field.setPadding(dp(18), dp(18), dp(18), dp(18));
     add(field, 16);
-    send = button("发送文字", true, this::submit);
+    send = button("发送文字", true, () -> {
+      if (restoreTarget == null) submit();
+      else if (restoreTarget == Link.session && restoreTarget.temporary)
+        startService(Link.restoreIntent(this, restoreTarget));
+      else draw();
+    });
     files =
         button(
             "选择照片或文件",
@@ -125,16 +147,10 @@ public class Main extends Activity {
               startActivityForResult(p, 7);
             });
     copy = button("复制收到的文字", false, this::copyLast);
-    stop = row("", 14, muted, 24);
-    stop.setGravity(Gravity.CENTER);
-    stop.setMinHeight(dp(44));
-    stop.setOnClickListener(
-        v -> {
-          if (Link.active) {
-            prefs.edit().putBoolean("paused", true).apply();
-            stopService(new Intent(this, Link.class));
-          } else start();
-        });
+    enableReceiver = row("开启后台接收", 14, muted, 24);
+    enableReceiver.setGravity(Gravity.CENTER);
+    enableReceiver.setMinHeight(dp(44));
+    enableReceiver.setOnClickListener(v -> start());
     Intent i = getIntent();
     String a = i.getAction();
     sharing =
@@ -148,6 +164,47 @@ public class Main extends Activity {
       if (s != null) field.setText(s);
       collect(i);
     }
+    if (!sharing && permitted() && prefs.contains("peer") && needsNearby()
+        && !prefs.getBoolean("nearbyAsked", false)) requestNearby();
+  }
+
+  boolean needsNearby() {
+    return Build.VERSION.SDK_INT >= 33 && prefs.getBoolean("fast", true)
+        && getPackageManager().hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)
+        && !DirectGroup.permitted(this);
+  }
+
+  void requestNearby() {
+    prefs.edit().putBoolean("nearbyAsked", true).apply();
+    requestPermissions(new String[] {Manifest.permission.NEARBY_WIFI_DEVICES}, 6);
+  }
+
+  void more(View anchor) {
+    PopupMenu menu = new PopupMenu(this, anchor);
+    if (!items.isEmpty() && shareIntent().resolveActivity(getPackageManager()) != null) {
+      menu.getMenu().add("快速分享").setOnMenuItemClickListener(item -> {
+        try {
+          startActivity(shareIntent());
+        } catch (ActivityNotFoundException | SecurityException e) {
+          toast("无法打开快速分享");
+        }
+        return true;
+      });
+    }
+    if (needsNearby()) menu.getMenu().add("允许附近设备加速").setOnMenuItemClickListener(item -> {
+      requestNearby();
+      return true;
+    });
+    menu.getMenu().add("选择电脑").setOnMenuItemClickListener(item -> {
+      choose();
+      return true;
+    });
+    if (Link.active && restoreTarget == null) menu.getMenu().add("停止后台接收").setOnMenuItemClickListener(item -> {
+      prefs.edit().putBoolean("paused", true).apply();
+      stopService(new Intent(this, Link.class));
+      return true;
+    });
+    menu.show();
   }
 
   void copyLast() {
@@ -175,7 +232,6 @@ public class Main extends Activity {
     }
     if (!items.isEmpty()) {
       field.setVisibility(View.GONE);
-      triedSystem = false;
       files.setBackground(null);
       files.setTextColor(muted);
       files.setText("取消选择");
@@ -184,7 +240,7 @@ public class Main extends Activity {
             if (sharing) finish();
             else recreate();
           });
-      send.setText("发送 " + items.size() + " 个文件");
+      draw();
     }
   }
 
@@ -222,9 +278,9 @@ public class Main extends Activity {
     return share;
   }
 
-  private boolean largeBatch() {
+  private boolean largeBatch(List<Uri> selected) {
     long remaining = 8L << 20;
-    for (Uri uri : items) {
+    for (Uri uri : selected) {
       try (android.database.Cursor cursor =
           getContentResolver()
               .query(uri, new String[] {android.provider.OpenableColumns.SIZE}, null, null, null)) {
@@ -236,20 +292,6 @@ public class Main extends Activity {
       }
     }
     return false;
-  }
-
-  // Keep the selection available on return: a second explicit tap uses MyTrans.
-  private boolean quickShare() {
-    try {
-      Intent share = shareIntent();
-      if (share.resolveActivity(getPackageManager()) == null) return false;
-      startActivity(share);
-      triedSystem = true;
-      send.setText("仍用 MyTrans 发送");
-      return true;
-    } catch (ActivityNotFoundException | SecurityException e) {
-      return false;
-    }
   }
 
   void append(Uri u) {
@@ -269,14 +311,23 @@ public class Main extends Activity {
         == PackageManager.PERMISSION_GRANTED;
   }
 
+  private boolean busy() {
+    Session session = Link.session;
+    if (session == null || !session.busy()) return false;
+    toast("传输完成后可切换设备");
+    return true;
+  }
+
   void choose() {
+    if (busy()) return;
     waiting = false;
     send.setEnabled(true);
     if (!permitted()) {
       requestPermissions(
           Build.VERSION.SDK_INT >= 33
               ? new String[] {
-                Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.POST_NOTIFICATIONS
+                Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.NEARBY_WIFI_DEVICES,
+                Manifest.permission.POST_NOTIFICATIONS
               }
               : new String[] {Manifest.permission.BLUETOOTH_CONNECT},
           5);
@@ -298,6 +349,7 @@ public class Main extends Activity {
                 startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS));
                 return;
               }
+              if (busy()) return;
               stopService(new Intent(this, Link.class));
               if (j != names.size() - 1) {
                 Link.last = "";
@@ -324,8 +376,15 @@ public class Main extends Activity {
   }
 
   public void onRequestPermissionsResult(int r, String[] ps, int[] gs) {
-    if (permitted()) choose();
-    else toast("请允许附近设备权限");
+    if (r == 6) {
+      if (!DirectGroup.permitted(this)) toast("未开启临时加速，仍可用蓝牙直传");
+      else if (Link.active)
+        startService(new Intent(this, Link.class).setAction(Link.RECHECK));
+      drawConnection();
+    } else if (permitted()) {
+      prefs.edit().putBoolean("nearbyAsked", true).apply();
+      choose();
+    } else toast("请允许附近设备权限");
   }
 
   void start() {
@@ -344,6 +403,11 @@ public class Main extends Activity {
         : (mode == Link.Mode.OFFLINE ? "" : mode.label + "   ") + Link.status;
     state.setText(status + (expanded ? "  ⌃" : "  ⌄"));
     if (!expanded) return;
+    Session session = Link.session;
+    if (session != null && session.temporary) {
+      connectionHint.setText("正在使用临时 Wi-Fi。停止后可重新选择同一文件续传。");
+      return;
+    }
     switch (mode) {
       case USB:
         connectionHint.setText("文件走数据线，无需 Wi-Fi。适合大文件，请保持插线并开启蓝牙。");
@@ -352,9 +416,13 @@ public class Main extends Activity {
         connectionHint.setText("文件走现有 Wi-Fi，适合大文件。请保持两端网络互通，并开启蓝牙。");
         break;
       case BLUETOOTH:
-        connectionHint.setText(prefs.getBoolean("fast", true)
-            ? "无需 Wi-Fi 就能传。想加速大文件，可让两端接入能互访的 Wi-Fi，再在 Mac 上点「重新连接」。"
-            : "无需 Wi-Fi 就能传。无线加速已关闭，点上方设备名可以开启。");
+        if (session != null && session.directCapable)
+          connectionHint.setText("无需同一 Wi-Fi。大文件可用临时无线连接，Mac 正在联网时会先询问。");
+        else if (needsNearby())
+          connectionHint.setText("无需 Wi-Fi 就能传。点右上角「更多」可允许附近设备加速。");
+        else connectionHint.setText(prefs.getBoolean("fast", true)
+            ? "无需 Wi-Fi 就能传。接入能互访的 Wi-Fi 后，在 Mac 上点「重新连接」可加速。"
+            : "无线加速已关闭，点上方设备名可以开启。");
         break;
       case OFFLINE:
         connectionHint.setText("两端打开蓝牙并完成配对，在手机开启后台接收。没有 Wi-Fi 也能传。");
@@ -365,11 +433,21 @@ public class Main extends Activity {
     device.setText(prefs.getString("name", "选择电脑") + "  ⌄");
     drawConnection();
     copy.setVisibility(Link.last.isEmpty() ? View.GONE : View.VISIBLE);
-    stop.setText(Link.active ? "停止后台接收" : "开启后台接收");
-    stop.setVisibility(prefs.contains("peer") ? View.VISIBLE : View.GONE);
-    if (waiting && Link.mode != Link.Mode.OFFLINE) {
+    Session session = Link.session;
+    boolean temporary = session != null && session.temporary;
+    boolean sending = session != null && (session.queued || session.sending);
+    restoreTarget = temporary ? session : null;
+    send.setText(temporary ? "停止传输并恢复网络"
+        : items.isEmpty() ? "发送文字" : "发送 " + items.size() + " 个文件");
+    send.setEnabled(temporary || (!waiting && !sizing && !sending));
+    send.setAlpha(send.isEnabled() ? 1f : 0.5f);
+    field.setVisibility(temporary || !items.isEmpty() ? View.GONE : View.VISIBLE);
+    files.setVisibility(temporary ? View.GONE : View.VISIBLE);
+    enableReceiver.setVisibility(!Link.active && prefs.contains("peer") ? View.VISIBLE : View.GONE);
+    if (waiting && Link.mode != Link.Mode.OFFLINE && !temporary && !sending) {
       waiting = false;
       send.setEnabled(true);
+      send.setAlpha(1f);
       send.post(
           () -> {
             if (hasWindowFocus()) submit();
@@ -413,32 +491,44 @@ public class Main extends Activity {
           20000);
       return;
     }
-    if (!items.isEmpty() && !triedSystem && Link.mode == Link.Mode.BLUETOOTH) {
-      send.setEnabled(false);
-      new Thread(
-              () -> {
-                boolean large = largeBatch();
-                runOnUiThread(
-                    () -> {
-                      send.setEnabled(true);
-                      if (!hasWindowFocus() || isFinishing() || isDestroyed()) return;
-                      if (Link.mode == Link.Mode.OFFLINE) {
-                        state.setText("连接已断开，请重新发送");
-                        return;
-                      }
-                      if (large && Link.mode == Link.Mode.BLUETOOTH && quickShare()) return;
-                      sendDirect();
-                    });
-              },
-              "File sizes")
-          .start();
+    Session session = Link.session;
+    if (session == null || session.temporary || session.queued || session.sending || sizing) return;
+    if (items.isEmpty() || Link.mode != Link.Mode.BLUETOOTH || !session.directCapable
+        || !DirectGroup.available(this)) {
+      sendDirect(session, Session.NORMAL);
       return;
     }
-    sendDirect();
+    sizing = true;
+    send.setEnabled(false);
+    List<Uri> selected = new ArrayList<>(items);
+    new Thread(() -> {
+      boolean large = largeBatch(selected);
+      runOnUiThread(() -> {
+        sizing = false;
+        if (isFinishing() || isDestroyed()) return;
+        draw();
+        if (!hasWindowFocus() || !selected.equals(items)) return;
+        if (!large || session.idleMac) {
+          sendDirect(session, large ? Session.IF_IDLE : Session.NORMAL);
+          return;
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("临时切网加速？")
+            .setMessage("Mac 会暂时离开当前 Wi-Fi，传完将尝试恢复。中途恢复网络会停止传输。")
+            .setPositiveButton("临时切网加速", (d, which) -> sendDirect(session, Session.ALLOW_SWITCH))
+            .setNegativeButton("仍用蓝牙", (d, which) -> sendDirect(session, Session.NORMAL))
+            .setNeutralButton("取消", null)
+            .show();
+      });
+    }, "File sizes").start();
   }
 
-  private void sendDirect() {
-    Intent i = new Intent(this, Link.class).setAction(Link.SEND);
+  private void sendDirect(Session expected, int choice) {
+    if (Link.session != expected || expected.temporary) {
+      toast("连接已变化，请重新发送");
+      return;
+    }
+    Intent i = new Intent(this, Link.class).setAction(Link.SEND).putExtra("direct", choice);
     if (items.isEmpty()) {
       String s = field.getText().toString();
       if (s.isEmpty()) {
@@ -455,7 +545,19 @@ public class Main extends Activity {
       i.setClipData(selectedFiles());
       i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
     }
-    startService(i);
+    if (!expected.reserve()) {
+      toast("请等当前传输结束");
+      return;
+    }
+    send.setEnabled(false);
+    try {
+      startService(i.putExtra("session", expected.id));
+    } catch (RuntimeException failure) {
+      expected.queued = false;
+      draw();
+      toast("无法读取所选内容，请重新选择");
+      return;
+    }
     if (sharing) finish();
     else if (!items.isEmpty()) recreate();
   }

@@ -9,7 +9,10 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   @Published var showConnection = false
   @Published var state = "请先在系统蓝牙中配对"
   @Published var latest = ""
-  @Published var fallback = [URL]()
+  @Published var selection = [URL]()
+  @Published var temporary: Temporary?
+  @Published var restoring = false
+  @Published var checkWiFi = false
   @Published var draft = ""
   @Published var autoCopy = UserDefaults.standard.bool(forKey: "autoCopy")
   var address = UserDefaults.standard.string(forKey: "peer")
@@ -19,9 +22,10 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   var checking = false
   var epoch = 0, retries = 0
   var retryAfter = Date.distantPast, forceBT = Date.distantPast
+  var lastResult: (message: String, until: Date)?
   var pending = [Item]()
   private var pendingDirect = false
-  var resume: FileRetry?
+  @Published var resume: FileRetry?
   var lastUSBCheck = Date.distantPast
   var feedback: (String) -> Void = { _ in }
   var open: (() -> Void)?
@@ -40,7 +44,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     if let d = devices.first(where: isPeer) { name = d.name ?? "手机" }
   }
   func choose(_ d: IOBluetoothDevice?) {
-    if transfer?.busy == true {
+    if transfer?.busy == true || switching {
       state = "传输完成后可切换"
       return
     }
@@ -50,8 +54,9 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     UserDefaults.standard.set(address, forKey: "peer")
     state = d == nil ? "请先在系统蓝牙中配对" : "正在连接"
     pending = []
+    lastResult = nil
     resume = nil
-    fallback = []
+    selection = []
     sharingFiles = []
     sharing?.delegate = nil
     sharing = nil
@@ -70,7 +75,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     mode = nil
   }
   func tick() {
-    guard address != nil, !checking, transfer?.busy != true else { return }
+    guard address != nil, !checking, !switching, transfer?.busy != true else { return }
     if link != nil && wantUSB && Date().timeIntervalSince(lastUSBCheck) < 30 && USB.plugged {
       return
     }
@@ -81,7 +86,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
       DispatchQueue.main.async { [weak self] in
         guard let self else { return }
         self.checking = false
-        guard self.address != nil, self.transfer?.busy != true else { return }
+        guard self.address != nil, !self.switching, self.transfer?.busy != true else { return }
         // After fast-path failure allow one quiet Bluetooth interval, then retry
         // only while idle. Never interrupt an active item to change paths.
         let retryFast = self.connected && self.forceBT != .distantPast && Date() >= self.forceBT
@@ -96,7 +101,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     }
   }
   func reconnect() {
-    guard transfer?.busy != true else { return }
+    guard !switching, transfer?.busy != true else { return }
     reset()
     retryAfter = .distantPast
     forceBT = .distantPast
@@ -111,17 +116,32 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     }
     let t = Transport(d, fast: Date() > forceBT)
     t.requestDelta = true
+    t.requestRoutes = true
+    t.idleWiFi = Direct.eligibility() == "idle"
     t.usb = wantUSB && Date() > forceBT
     let x = Transfer(t)
     let token = epoch
     transfer = x
     link = t
-    t.onState = { [weak self] in self?.state = $0 }
+    let incoming = t.onFrame
+    t.onFrame = { [weak self] type, data in
+      guard let self, self.epoch == token else { return }
+      self.temporary?.lastProgress = Date()
+      if type == 11 || type == 12 || type == 14 { self.control(type, data) }
+      else { incoming?(type, data) }
+    }
+    t.onState = { [weak self] message in
+      guard let self, self.epoch == token else { return }
+      self.state = message
+    }
     t.onReady = { [weak self] mode in
       guard let self, token == self.epoch else { return }
       self.mode = mode
       self.retries = 0
-      self.state = "已连接"
+      if let result = self.lastResult, Date() < result.until {
+        self.state = result.message
+      } else { self.state = "已连接" }
+      self.lastResult = nil
       if let ticket = self.resume {
         self.resume = nil
         if ticket.valid() && self.link?.deltaEnabled == true {
@@ -136,6 +156,10 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     }
     t.onEnd = { [weak self] why in
       guard let self, token == self.epoch else { return }
+      if self.temporary != nil {
+        self.stopTemporary("临时连接中断，请重新发送")
+        return
+      }
       let busy = self.transfer?.busy == true
       if ["加速连接中断", "蓝牙已断开", "蓝牙写入失败"].contains(why),
         let ticket = self.transfer?.retryTicket()
@@ -165,8 +189,13 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
       self.retries += 1
       self.retryAfter = Date().addingTimeInterval(min(30, Double(self.retries * 3)))
     }
-    x.status = { [weak self] s in self?.state = s }
-    x.sent = { [weak self] in self?.feedback("checkmark.circle.fill") }
+    x.status = { [weak self] s in
+      guard let self, self.epoch == token else { return }
+      self.temporary?.lastProgress = Date()
+      self.state = s
+    }
+    x.sent = { [weak self] in self?.sentBatch() }
+    x.failed = { [weak self] in self?.stopTemporary("文件不可读，请重新选择") }
     x.received = { [weak self] item in
       guard let self else { return }
       switch item {
@@ -193,13 +222,21 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   }
   func send(_ items: [Item], direct: Bool = false) {
     if items.isEmpty { return }
+    guard !switching, selection.isEmpty, sharing == nil else {
+      feedback("exclamationmark.circle")
+      open?()
+      return
+    }
     if connected {
       if !direct && mode == .bluetooth && resume == nil {
         let urls = items.compactMap { item -> URL? in
           if case .file(let url) = item { return url }
           return nil
         }
-        if urls.count == items.count && largeBatch(urls) && airDrop(urls) { return }
+        if urls.count == items.count && largeBatch(urls) {
+          offerAcceleration(urls)
+          return
+        }
       }
       transfer?.enqueue(items)
       feedback("arrow.up.circle.fill")
@@ -258,6 +295,14 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     }
     return false
   }
+  func sendSelected() {
+    let files = selection
+    selection = []
+    send(files.map(Item.file), direct: true)
+  }
+  func systemShare() {
+    if !airDrop(selection) { state = "隔空投送不可用" }
+  }
   private func airDrop(_ urls: [URL]) -> Bool {
     guard sharing == nil else {
       state = "请先完成当前隔空投送，再发送新文件"
@@ -267,7 +312,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     guard let service = NSSharingService(named: .sendViaAirDrop),
       service.canPerform(withItems: urls)
     else { return false }
-    fallback = []
+    selection = []
     sharingFiles = urls
     sharing = service
     service.delegate = self
@@ -279,14 +324,14 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   func sharingService(_ service: NSSharingService, didShareItems items: [Any]) {
     guard sharing === service else { return }
     sharing = nil
-    fallback = []
+    selection = []
     sharingFiles = []
     state = "已通过隔空投送分享"
   }
   func sharingService(_ service: NSSharingService, didFailToShareItems items: [Any], error: Error) {
     guard sharing === service else { return }
     sharing = nil
-    fallback = sharingFiles
+    selection = sharingFiles
     sharingFiles = []
     state = "隔空投送未完成"
   }

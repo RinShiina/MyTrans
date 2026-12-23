@@ -98,17 +98,17 @@ final class PartialFiles {
               || now - entry.created >= TTL
               || entry.key.equals(completed)
               || entry.bytes < Delta.BLOCK_SIZE
-              || entry.bytes > Wire.DELTA_MAX) discard(uri);
+              || entry.bytes > Delta.MAX_SIZE) discard(uri);
           else entries.add(entry);
         }
       } catch (IOException | RuntimeException ignored) {
         // Never open or delete an unverified URI.
       }
     }
-    // Keep the longest prefix per transfer, then bound idle storage to 1 GiB / 8 files.
+    // Keep the longest prefix per transfer, then bound idle storage to 16 GiB / 8 files.
     entries.sort(Comparator.comparingLong((Entry e) -> e.bytes).reversed());
     Set<String> seen = new HashSet<>();
-    long remaining = Wire.DELTA_MAX;
+    long remaining = Delta.MAX_SIZE;
     Uri result = null;
     for (Entry entry : entries) {
       if (seen.size() >= 8 || entry.bytes > remaining || !seen.add(entry.key)) {

@@ -1,3 +1,4 @@
+import CoreWLAN
 import CryptoKit
 import Foundation
 import IOBluetooth
@@ -133,6 +134,28 @@ final class Fast {
   }
 }
 
+// Versioned HELLO. Each field is a length-prefixed v1 endpoint or [1] for absent.
+struct Routes {
+  let flags: UInt8
+  let usb, ipv4, ipv6: Data
+  init?(_ packet: Data) {
+    var bytes = packet[...]
+    guard bytes.popFirst() == 1, bytes.popFirst() == 2, let flags = bytes.popFirst() else { return nil }
+    self.flags = flags
+    func field(_ size: Int) -> Data? {
+      guard let n = bytes.popFirst(), n == 1 || n == size,
+        bytes.count >= Int(n), bytes.first == 1 else { return nil }
+      defer { bytes = bytes.dropFirst(Int(n)) }
+      return Data(bytes.prefix(Int(n)))
+    }
+    guard let usb = field(39), let v4 = field(39), let v6 = field(51),
+      bytes.isEmpty, usb.count == 1 || Array(usb[1...4]) == [127,0,0,1] else { return nil }
+    self.usb = usb
+    ipv4 = v4
+    ipv6 = v6
+  }
+}
+
 final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
   let device: IOBluetoothDevice
   var channel: IOBluetoothRFCOMMChannel?
@@ -150,6 +173,13 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
   var onEnd: ((String) -> Void)?
   var usb = false
   var requestDelta = false
+  var requestRoutes = false
+  var idleWiFi = false
+  private(set) var largeEnabled = false
+  private(set) var directEnabled = false
+  private var candidates = [UInt8: Fast]()
+  private var attempt = 0
+  private var gotOffer = false
   private(set) var deltaEnabled = false
   var localPort: UInt16?
   let allowFast: Bool
@@ -219,7 +249,9 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
     if error != 0 { return end("蓝牙连接失败") }
     stage = .negotiate
     let mode: UInt8 = usb ? 2 : (allowFast ? 1 : 0)
-    bluetooth(0, Data([1, mode | (requestDelta ? 0x40 : 0)]), {})
+    var capabilities: UInt8 = requestDelta ? 0x40 : 0
+    if requestRoutes { capabilities |= idleWiFi ? 0x30 : 0x20 }
+    bluetooth(0, Data([1, mode | capabilities]), {})
   }
   func rfcommChannelClosed(_ ch: IOBluetoothRFCOMMChannel!) { end("蓝牙已断开") }
   func rfcommChannelData(
@@ -233,7 +265,8 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
       let type = input.first!
       let b = Data(input.dropFirst(5).prefix(len))
       input.removeFirst(5 + len)
-      if stage == .negotiate && type == 0 {
+      if stage == .negotiate && type == 0 && !gotOffer {
+        gotOffer = true
         negotiate(b)
       } else if stage == .online && fast == nil {
         onFrame?(type, b)
@@ -243,52 +276,115 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
     }
   }
   func negotiate(_ message: Data) {
+    if requestRoutes && message.starts(with: [1, 2]) {
+      guard let routes = Routes(message) else { return end("无效的连接参数") }
+      deltaEnabled = requestDelta && routes.flags & 1 != 0
+      largeEnabled = deltaEnabled
+      directEnabled = routes.flags & 2 != 0
+      if usb && routes.usb.count == 39 {
+        connectUSB(routes.usb) { [weak self] link in
+          guard let self else { return }
+          if let link { self.select(link, route: 1) } else { self.connectLAN(routes) }
+        }
+      } else { connectLAN(routes) }
+      return
+    }
+    // v0.1 and the previous single-endpoint handshake.
     var offer = message
     if requestDelta && (offer.count == 2 || offer.count == 40) && offer.last == 1 {
       deltaEnabled = true
       offer.removeLast()
     }
-    guard offer.first == 1 else { return end("请更新两端版本") }
+    guard offer.first == 1, offer.count == 1 || offer.count == 39 else { return end("请更新两端版本") }
     if usb && offer.count == 39 && Array(offer[1...4]) == [127, 0, 0, 1] {
-      let port = Int(offer[5]) * 256 + Int(offer[6])
-      DispatchQueue.global().async { [weak self] in
-        let local = USB.adb(["-d", "forward", "tcp:0", "tcp:\(port)"]).flatMap(UInt16.init)
-        DispatchQueue.main.async { [weak self] in
-          guard let self, self.stage == .negotiate else {
-            if let local { USB.remove(local) }
-            return
-          }
-          self.localPort = local
-          self.connect(offer)
+      connectUSB(offer) { [weak self] link in self?.select(link, route: 1) }
+    } else if allowFast, let link = Fast(offer) {
+      usb = false
+      race([1: link], timeout: 2.5) { [weak self] _, winner in self?.select(winner, route: 1) }
+    } else { select(nil, route: 0) }
+  }
+
+  private func connectUSB(_ offer: Data, completion: @escaping (Fast?) -> Void) {
+    let port = Int(offer[5]) * 256 + Int(offer[6])
+    guard port > 0 else { completion(nil); return }
+    DispatchQueue.global().async { [weak self] in
+      let local = USB.adb(["-d", "forward", "tcp:0", "tcp:\(port)"]).flatMap(UInt16.init)
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.stage == .negotiate else {
+          if let local { USB.remove(local) }
+          return
+        }
+        guard let local else { completion(nil); return }
+        self.localPort = local
+        guard let link = Fast(offer, localPort: local) else {
+          self.clearPort()
+          completion(nil)
+          return
+        }
+        self.race([1: link], timeout: 2) { [weak self] _, winner in
+          if winner == nil { self?.clearPort() }
+          completion(winner)
         }
       }
-    } else {
-      connect(offer)
     }
   }
-  func connect(_ offer: Data) {
-    guard allowFast || usb, let f = Fast(offer, localPort: localPort) else { return select(false) }
-    fast = f
-    f.onFrame = { [weak self] type, b in
-      if type == 0 && b == Data([1]) { self?.select(true) } else { self?.select(false) }
+
+  private func connectLAN(_ routes: Routes) {
+    usb = false
+    guard allowFast else { select(nil, route: 0); return }
+    var available = [UInt8: Fast]()
+    available[2] = Fast(routes.ipv4)
+    if let name = CWWiFiClient.shared().interface()?.interfaceName {
+      available[3] = Fast(routes.ipv6, linkLocalInterface: name)
     }
-    f.failed = { [weak self] in self?.select(false) }
-    f.start()
-    later(2.5) { [weak self] in if self?.stage == .negotiate { self?.select(false) } }
+    race(available, timeout: 1.8) { [weak self] route, winner in self?.select(winner, route: route) }
   }
-  func select(_ useFast: Bool) {
-    guard stage == .negotiate else { return }
-    if !useFast {
-      fast?.close()
-      fast = nil
-      clearPort()
+
+  // All callbacks run on the main queue. A timeout from an earlier phase
+  // cannot close a later race, even when it reuses the same route number.
+  func race(_ links: [UInt8: Fast], timeout: Double, completion: @escaping (UInt8, Fast?) -> Void) {
+    guard !links.isEmpty else { completion(0, nil); return }
+    attempt += 1
+    let generation = attempt
+    candidates = links
+    func finish(_ id: UInt8) {
+      guard self.attempt == generation, self.stage != .closed else { return }
+      self.attempt += 1
+      let winner = self.candidates.removeValue(forKey: id)
+      winner?.onFrame = nil
+      winner?.failed = nil
+      for link in self.candidates.values { link.close() }
+      self.candidates.removeAll()
+      completion(id, winner)
     }
-    fast?.onFrame = onFrame
-    fast?.failed = { [weak self] in self?.end("加速连接中断") }
+    for (id, link) in links {
+      link.failed = { [weak link] in
+        guard self.attempt == generation, let link, self.candidates[id] === link else { return }
+        self.candidates.removeValue(forKey: id)?.close()
+        if self.candidates.isEmpty { finish(0) }
+      }
+      link.onFrame = { [weak link] type, bytes in
+        if type == 0 && bytes == Data([1]) { finish(id) } else { link?.failed?() }
+      }
+      link.start()
+    }
+    later(timeout) { finish(0) }
+  }
+
+  func use(_ link: Fast) {
+    fast = link
+    link.onFrame = onFrame
+    link.failed = { [weak self] in self?.end("加速连接中断") }
+  }
+
+  private func select(_ winner: Fast?, route: UInt8) {
+    guard stage == .negotiate else { winner?.close(); return }
+    if let winner { use(winner) } else { clearPort() }
     stage = .online
-    bluetooth(0, Data([1, useFast ? 1 : 0])) { [weak self] in
-      guard let self else { return }
-      self.onReady?(useFast ? (self.usb ? .usb : .wireless) : .bluetooth)
+    let mode: TransferMode = winner == nil ? .bluetooth : (usb ? .usb : .wireless)
+    bluetooth(0, Data([1, winner == nil ? 0 : route])) { [weak self] in
+      guard let self, self.stage == .online else { return }
+      self.onReady?(mode)
     }
   }
   func send(_ type: UInt8, _ b: Data, _ done: @escaping () -> Void = {}) {
@@ -338,6 +434,9 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
   func end(_ why: String) {
     guard stage != .closed else { return }
     stage = .closed
+    attempt += 1
+    for link in candidates.values { link.close() }
+    candidates.removeAll()
     fast?.close()
     clearPort()
     channel?.setDelegate(nil)

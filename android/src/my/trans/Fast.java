@@ -11,12 +11,44 @@ final class Fast implements Closeable {
   ServerSocket listener;
   volatile Socket socket;
   volatile boolean ready;
+  private boolean closed;
+
+  static Inet6Address localV6(String name) {
+    if (name == null) return null;
+    try {
+      NetworkInterface nic = NetworkInterface.getByName(name);
+      if (nic != null) {
+        for (InetAddress ip : java.util.Collections.list(nic.getInetAddresses())) {
+          if (ip instanceof Inet6Address && ip.isLinkLocalAddress()) return (Inet6Address) ip;
+        }
+      }
+    } catch (SocketException | RuntimeException ignored) {
+    }
+    return null;
+  }
+
+  byte[] offerV6(Context ctx) {
+    try {
+      ConnectivityManager cm = ctx.getSystemService(ConnectivityManager.class);
+      for (Network n : cm.getAllNetworks()) {
+        NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+        if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue;
+        LinkProperties p = cm.getLinkProperties(n);
+        InetAddress ip = p == null ? null : localV6(p.getInterfaceName());
+        if (ip != null) return offer(ip);
+      }
+    } catch (RuntimeException ignored) {
+    }
+    return new byte[] {1};
+  }
 
   InetAddress wifi(Context ctx) {
     ConnectivityManager cm = ctx.getSystemService(ConnectivityManager.class);
     for (Network network : cm.getAllNetworks()) {
       NetworkCapabilities cap = cm.getNetworkCapabilities(network);
-      if (cap == null || !cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue;
+      if (cap == null || !cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+          || !cap.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue;
       LinkProperties props = cm.getLinkProperties(network);
       if (props == null) continue;
       for (LinkAddress a : props.getLinkAddresses()) {
@@ -36,7 +68,8 @@ final class Fast implements Closeable {
     }
   }
 
-  byte[] offer(InetAddress ip) {
+  synchronized byte[] offer(InetAddress ip) {
+    if (closed) return new byte[] {1};
     if (!(ip instanceof Inet4Address) && !(ip instanceof Inet6Address && ip.isLinkLocalAddress()))
       return new byte[] {1};
     try {
@@ -58,15 +91,21 @@ final class Fast implements Closeable {
   void accept() {
     try {
       Socket s = listener.accept();
-      socket = s;
+      synchronized (this) {
+        if (closed) { s.close(); return; }
+        socket = s;
+      }
       s.setTcpNoDelay(true);
       s.setSoTimeout(4500);
       Wire w = new Wire(s.getInputStream(), s.getOutputStream(), key);
       byte[] b = w.read();
       if (w.type != Wire.HELLO || b.length != 1 || b[0] != 1) throw new IOException();
       s.setSoTimeout(0);
-      stream = w;
-      ready = true;
+      synchronized (this) {
+        if (closed) return;
+        stream = w;
+        ready = true;
+      }
       w.frame(Wire.HELLO, b);
     } catch (Exception e) {
       close();
@@ -80,7 +119,9 @@ final class Fast implements Closeable {
 
   Wire stream;
 
-  public void close() {
+  public synchronized void close() {
+    closed = true;
+    ready = false;
     try {
       if (listener != null) listener.close();
     } catch (IOException ignored) {

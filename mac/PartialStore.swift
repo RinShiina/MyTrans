@@ -10,7 +10,7 @@ struct PartialStore {
       for: .cachesDirectory,
       in: .userDomainMask)[0].appendingPathComponent(
         "local.mytrans.desktop/partial-v1", isDirectory: true))
-  static let maxBytes: Int64 = 1 << 30
+  static let maxBytes = Delta.maxSize
   static let block = Int64(Delta.blockSize)
 
   func key(peer: String, header: Data) -> String {
@@ -37,7 +37,8 @@ struct PartialStore {
       guard fstat(fd, &meta) == 0, meta.st_size == e.size, (meta.st_mode & S_IFMT) == S_IFREG else {
         continue
       }
-      let length = e.size / Self.block * Self.block
+      let block = Int64(Delta.blockFor(size))
+      let length = e.size / block * block
       if length > 0 { return (f, length) }
     }
     return nil

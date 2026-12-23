@@ -21,3 +21,18 @@ for n in 0..<link.count {
   precondition(Fast(Data(link.prefix(n)), linkLocalInterface: "lo0") == nil)
 }
 print("IPv4, loopback and scoped IPv6 offer validation OK")
+
+func routes(_ fields: Data...) -> Data {
+  fields.reduce(Data([1, 2, 3])) { $0 + Data([UInt8($1.count)]) + $1 }
+}
+let absent = Data([1])
+let all = routes(loopback, local, link)
+let parsed = Routes(all)!
+precondition(parsed.flags == 3 && parsed.usb == loopback && parsed.ipv4 == local && parsed.ipv6 == link)
+precondition(Routes(routes(absent, absent, absent)) != nil)
+precondition(Routes(routes(absent, local, link)) != nil)
+precondition(Routes(routes(local, local, link)) == nil)
+precondition(Routes(routes(absent, link, local)) == nil)
+precondition(Routes(all + Data([0])) == nil)
+for n in 0..<all.count { precondition(Routes(all.prefix(n)) == nil) }
+print("Negotiated route list validation OK")

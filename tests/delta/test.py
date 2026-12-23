@@ -20,7 +20,9 @@ def run(*args):
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / "check"
     run("swiftc", "-O", "mac/Delta.swift", "tests/delta/main.swift", "-o", exe)
-    run(jdk / "javac", "-d", tmp, "android/src/my/trans/Delta.java", "tests/delta/Check.java")
+    run(jdk / "javac", "-d", tmp, "android/src/my/trans/Delta.java",
+        "android/src/my/trans/BlockCodec.java", "android/src/my/trans/Wire.java",
+        "tests/delta/Check.java", "tests/delta/Large.java")
     fixture = Path(tmp) / "fixture"
     for size in [0, 1, block - 1, block, block + 1, block * 2, block * 3 + 13]:
         data = source[:size]
@@ -31,4 +33,12 @@ with tempfile.TemporaryDirectory() as tmp:
         fixture.with_suffix(".sha").write_bytes(reference)
         run(exe, fixture)
         run(jdk / "java", "-ea", "-cp", tmp, "my.trans.Check", fixture)
-print("Delta SHA-256 OK · Swift / Java / Python")
+
+    prefix = 1 << 30
+    stride = 2 * block
+    with fixture.open("wb") as f:
+        f.truncate(prefix + stride + 1)
+    fixture.with_suffix(".sha").write_bytes(hashlib.sha256(bytes(stride)).digest() * (prefix // stride))
+    run(exe, fixture, "--large")
+    run(jdk / "java", "-ea", "-Xmx64m", "-cp", tmp, "my.trans.Large", fixture)
+print("Delta SHA-256 and 1 GiB prefix OK · Swift / Java / Python")

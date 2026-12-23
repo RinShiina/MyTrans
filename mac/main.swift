@@ -9,14 +9,24 @@ struct Panel: View {
   private var connectionHint: String {
     switch m.mode {
     case .bluetooth:
-      return "无需 Wi-Fi 就能传。想加速大文件，可让两端接入能互访的 Wi-Fi，再点「…」里的「重新连接」。"
+      return "无需联网。大文件可临时直连，切换已连接的 Wi-Fi 前会先询问。"
     case .wireless:
-      return "文件走现有 Wi-Fi，适合大文件。请保持两端网络互通，并开启蓝牙。"
+      return m.temporary == nil ? "通过现有 Wi-Fi 传输，请保持蓝牙开启。" : "正与手机临时直连。恢复网络会停止本次传输。"
     case .usb:
       return "文件走数据线，无需 Wi-Fi。适合大文件，请保持插线并开启蓝牙。"
     case nil:
       return "两端打开蓝牙并完成配对，在手机开启后台接收。没有 Wi-Fi 也能传。"
     }
+  }
+
+  private var directButton: some View {
+    let active = m.temporary != nil
+    return Button {
+      if active { m.stopTemporary() }
+      else { m.startTemporary(m.selection, allowSwitch: true) }
+    } label: {
+      Text(active ? "停止传输并恢复网络" : "临时切网加速").frame(maxWidth: .infinity)
+    }.buttonStyle(.borderedProminent).controlSize(.large)
   }
 
   var body: some View {
@@ -57,15 +67,11 @@ struct Panel: View {
               m.state = "续传已取消"
             }
           }
-          Button("重新连接") { m.reconnect() }
-          Button("打开接收目录") { m.folder() }
-          if !m.fallback.isEmpty {
-            Button("仍用 MyTrans 发送") {
-              let items = m.fallback.map(Item.file)
-              m.fallback = []
-              m.send(items, direct: true)
-            }
+          Button("重新连接") { m.reconnect() }.disabled(m.switching || m.transfer?.busy == true)
+          if !m.selection.isEmpty {
+            Button("通过隔空投送发送…") { m.systemShare() }.disabled(m.switching)
           }
+          Button("打开接收目录") { m.folder() }
           Divider()
           Toggle("收到文字时自动复制", isOn: $m.autoCopy).onChange(of: m.autoCopy) { _, v in
             UserDefaults.standard.set(v, forKey: "autoCopy")
@@ -81,30 +87,69 @@ struct Panel: View {
         Text(connectionHint).font(.callout).foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
       }
-      HStack(spacing: 8) {
-        TextField("写点文字…", text: $m.draft, axis: .vertical).textFieldStyle(.plain).lineLimit(1...5)
-        Button {
-          m.send([.text(m.draft)])
-          m.draft = ""
-        } label: {
-          Image(systemName: "arrow.up.circle.fill").font(.system(size: 24)).foregroundStyle(
-            m.draft.isEmpty ? Color.secondary.opacity(0.35) : Color.accentColor)
-        }.buttonStyle(.plain).disabled(m.draft.isEmpty || m.address == nil).keyboardShortcut(
-          .return, modifiers: .command)
-      }.padding(10).background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 12))
-      HStack(spacing: 10) {
-        Button {
-          m.paste(.general)
-        } label: {
-          Label("发剪贴板", systemImage: "doc.on.clipboard").frame(maxWidth: .infinity)
+      if m.checkWiFi {
+        HStack {
+          Text("未确认原网络已恢复").font(.callout)
+          Spacer()
+          Button("检查 Wi-Fi") {
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.wifi-settings-extension")!)
+            m.checkWiFi = false
+          }
         }
-        .buttonStyle(.borderedProminent).help("⌃⌥V")
-        Button {
-          m.files()
-        } label: {
-          Label("发文件", systemImage: "folder").frame(maxWidth: .infinity)
+      }
+      if m.switching {
+        VStack(alignment: .leading, spacing: 8) {
+          if !m.restoring || m.connected {
+            Text(m.state).font(.callout).lineLimit(2)
+          } else { ProgressView().controlSize(.small) }
+          if !m.restoring { directButton }
         }
-      }.controlSize(.large).disabled(m.address == nil)
+      } else if let first = m.selection.first {
+        VStack(alignment: .leading, spacing: 10) {
+          HStack {
+            Text(m.selection.count == 1 ? first.lastPathComponent : "已选 \(m.selection.count) 项")
+              .font(.headline).lineLimit(1).truncationMode(.middle)
+            Spacer()
+            Button { m.selection = []; m.state = "已取消" } label: {
+              Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+            }.buttonStyle(.plain).help("取消发送")
+          }
+          if m.canAccelerate {
+            Text("临时加速会让 Mac 离开当前 Wi-Fi。传完自动尝试恢复，也可随时停止。")
+              .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+          }
+          HStack {
+            if m.canAccelerate { directButton }
+            Button(m.mode == .bluetooth ? "用蓝牙发送" : "继续发送") { m.sendSelected() }
+              .controlSize(.large)
+          }
+        }
+      } else {
+        HStack(spacing: 8) {
+          TextField("写点文字…", text: $m.draft, axis: .vertical).textFieldStyle(.plain).lineLimit(1...5)
+          Button {
+            m.send([.text(m.draft)])
+            m.draft = ""
+          } label: {
+            Image(systemName: "arrow.up.circle.fill").font(.system(size: 24)).foregroundStyle(
+              m.draft.isEmpty ? Color.secondary.opacity(0.35) : Color.accentColor)
+          }.buttonStyle(.plain).disabled(m.draft.isEmpty || m.address == nil).keyboardShortcut(
+            .return, modifiers: .command)
+        }.padding(10).background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 12))
+        HStack(spacing: 10) {
+          Button {
+            m.paste(.general)
+          } label: {
+            Label("发剪贴板", systemImage: "doc.on.clipboard").frame(maxWidth: .infinity)
+          }
+          .buttonStyle(.borderedProminent).help("⌃⌥V")
+          Button {
+            m.files()
+          } label: {
+            Label("发文件", systemImage: "folder").frame(maxWidth: .infinity)
+          }
+        }.controlSize(.large).disabled(m.address == nil)
+      }
       if !m.latest.isEmpty {
         Button {
           m.copyLatest()
@@ -117,7 +162,7 @@ struct Panel: View {
           .padding(10).background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
         }.buttonStyle(.plain).help("复制收到的文字")
       }
-      if m.connected {
+      if m.connected && !m.switching {
         HStack {
           Text(m.state == "已连接" ? "拖文件到菜单栏图标 · ⌃⌥V 发剪贴板" : m.state).font(.caption).foregroundStyle(
             .secondary
@@ -199,11 +244,22 @@ final class Delegate: NSObject, NSApplicationDelegate {
     RegisterEventHotKey(
       UInt32(kVK_ANSI_V), UInt32(controlKey | optionKey),
       EventHotKeyID(signature: 0x4d54_5253, id: 1), GetApplicationEventTarget(), 0, &hotkey)
+    Direct.recover()
     PartialStore.shared.prune()
     m.refresh()
     m.tick()
     Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in self?.m.tick() }
     if m.address == nil { present() }
+  }
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    guard m.switching else { return .terminateNow }
+    m.stopTemporary()
+    func finishWhenReady() {
+      if !self.m.restoring { sender.reply(toApplicationShouldTerminate: true) }
+      else { later(0.15, finishWhenReady) }
+    }
+    later(0.1, finishWhenReady)
+    return .terminateLater
   }
   func applicationWillTerminate(_ notification: Notification) {
     if let port = m.link?.localPort {

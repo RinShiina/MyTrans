@@ -14,8 +14,9 @@ final class Wire {
   static final UUID ID = UUID.fromString("2bd1d644-f348-4c66-b002-4ece51c32b4d");
   static final int HELLO = 0, FILE = 1, TEXT = 2, CHUNK = 3, END = 4, ACK = 5;
   static final int PACKED = 6, DELTA = 7, MANIFEST = 8, REFERENCE = 9;
-  static final int CAP_DELTA = 0x40, DELTA_MAX = 1 << 30;
+  static final int CAP_DELTA = 0x40;
   boolean deltaEnabled;
+  boolean largeEnabled;
   // Only a broken data write is replayable. After END an ACK may have been lost.
   boolean interruptedWrite;
   private boolean resumable;
@@ -111,8 +112,16 @@ final class Wire {
     void update(long n);
   }
 
+  // References can finish crossing the wire long before the receiver has
+  // copied the promised bytes on disk. Keep the original timeout for normal sends.
+  static int ackWait(long reused) {
+    long extra = Math.max(0L, Math.min(reused, Delta.MAX_SIZE) - Delta.LEGACY_MAX);
+    return 45 + (int) (extra / (64L << 20));
+  }
+
   boolean canDelta(long size) {
-    return deltaEnabled && size >= (1 << 20) && size <= DELTA_MAX;
+    return deltaEnabled && size >= (1 << 20)
+        && size <= (largeEnabled ? Delta.MAX_SIZE : Delta.LEGACY_MAX);
   }
 
   // Only the sender waits here. The receive loop remains free to dispatch inbound frames.
@@ -129,7 +138,7 @@ final class Wire {
 
   void acceptManifest(byte[] data) throws IOException {
     CompletableFuture<byte[]> pending = expectedManifest;
-    if (data.length > 128 * 1024
+    if (data.length > Delta.MAX_MANIFEST
         || data.length % 32 != 0
         || pending == null
         || !pending.complete(data)) throw new IOException("无效的文件摘要");
@@ -153,8 +162,9 @@ final class Wire {
 
     boolean compare = manifest != null && manifest.length > 0;
     MessageDigest hash = MessageDigest.getInstance("SHA-256");
-    byte[] buf = new byte[compare ? Delta.BLOCK_SIZE : key == null ? 32768 : LIMIT];
-    byte[] part = compare && key == null ? new byte[32768] : buf;
+    int frameSize = key == null ? 32768 : LIMIT;
+    byte[] buf = new byte[compare ? Delta.blockFor(size) : frameSize];
+    byte[] part = buf.length > frameSize ? new byte[frameSize] : buf;
     long n = 0, reused = 0;
     for (int count; (count = src.read(buf)) != -1; ) {
       if (count == 0) continue;
@@ -167,7 +177,7 @@ final class Wire {
       }
       if (size >= 0 && n + count > size) throw new IOException("文件大小发生变化");
       hash.update(buf, 0, count);
-      if (compare && Delta.matches(manifest, n, buf, count)) {
+      if (compare && Delta.matches(manifest, n, buf, count, size)) {
         frame(REFERENCE, ByteBuffer.allocate(4).putInt(count).array());
         reused += count;
         progress.update(n += count);

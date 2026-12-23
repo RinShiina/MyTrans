@@ -11,16 +11,20 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.util.function.BooleanSupplier;
 
 // Hold the same descriptor from the manifest through the final reference.
 final class PreviousFile implements Closeable {
   private FileInputStream file;
   private long size;
+  private int block;
 
-  byte[] find(Context context, Uri collection, String folder, String name, Uri partial) {
+  byte[] find(Context context, Uri collection, String folder, String name, Uri partial,
+      long total, BooleanSupplier cancelled) {
+    block = Delta.blockFor(total);
     if (partial != null) {
-      byte[] prefix = load(context, partial, true);
-      if (prefix.length > 0) return prefix;
+      byte[] prefix = load(context, partial, true, total, cancelled);
+      if (prefix.length > 0 || cancelled.getAsBoolean()) return prefix;
     }
     String owner = context.getPackageName();
     String[] fields = {
@@ -54,21 +58,22 @@ final class PreviousFile implements Closeable {
             || !owner.equals(c.getString(3))) return new byte[0];
         uri = ContentUris.withAppendedId(collection, c.getLong(0));
       }
-      return load(context, uri, false);
+      return load(context, uri, false, total, cancelled);
     } catch (RuntimeException ignored) {
       return new byte[0];
     }
   }
 
-  private byte[] load(Context context, Uri uri, boolean partial) {
+  private byte[] load(Context context, Uri uri, boolean partial, long total,
+      BooleanSupplier cancelled) {
     try {
       ParcelFileDescriptor fd = context.getContentResolver().openFileDescriptor(uri, "r");
       if (fd == null) return new byte[0];
       file = new ParcelFileDescriptor.AutoCloseInputStream(fd);
       FileChannel channel = file.getChannel();
-      size = channel.size();
-      if (partial) size -= size % Delta.BLOCK_SIZE;
-      if (size > 0 && size <= Wire.DELTA_MAX) return Delta.manifest(channel, size);
+      size = Math.min(channel.size(), total);
+      if (partial) size -= size % block;
+      if (size > 0) return Delta.manifest(channel, size, total, cancelled);
     } catch (IOException | RuntimeException ignored) {
       // Unavailable files and unseekable providers fall back to a full transfer.
     }
@@ -79,9 +84,9 @@ final class PreviousFile implements Closeable {
   byte[] read(long offset, int length) throws IOException {
     if (file == null
         || offset < 0
-        || offset % Delta.BLOCK_SIZE != 0
+        || offset % block != 0
         || length <= 0
-        || length != Math.min(Delta.BLOCK_SIZE, size - offset)) throw new IOException("无效的文件引用");
+        || length != Math.min(block, size - offset)) throw new IOException("无效的文件引用");
     ByteBuffer data = ByteBuffer.allocate(length);
     while (data.hasRemaining()) {
       if (file.getChannel().read(data, offset + data.position()) <= 0)

@@ -16,7 +16,15 @@ import java.util.*;
 import java.util.concurrent.*;
 
 public class Link extends Service {
-  static volatile String status = "未连接", last = "", mode = "";
+  enum Mode {
+    OFFLINE(""), BLUETOOTH("蓝牙直连"), WIRELESS("无线加速"), USB("USB 直连");
+
+    final String label;
+    Mode(String label) { this.label = label; }
+  }
+
+  static volatile Mode mode = Mode.OFFLINE;
+  static volatile String status = "未连接", last = "";
   static volatile boolean active;
   static volatile Runnable refresh;
   static final String SEND = "my.trans.SEND", COPY = "my.trans.COPY", STOP = "my.trans.STOP";
@@ -198,7 +206,7 @@ public class Link extends Service {
                         "Bluetooth monitor")
                     .start();
               } else f.close();
-              mode = accelerated ? (usb ? "USB 直连" : "Wi-Fi 加速") : "蓝牙直连";
+              mode = accelerated ? (usb ? Mode.USB : Mode.WIRELESS) : Mode.BLUETOOTH;
               Wire connected = accelerated ? f.stream : bt;
               connected.deltaEnabled = delta;
               wire = connected;
@@ -208,7 +216,7 @@ public class Link extends Service {
               Wire old = wire;
               wire = null;
               if (old != null) old.disconnected();
-              mode = "";
+              mode = Mode.OFFLINE;
               peer = null;
               CountDownLatch a = ack;
               if (a != null) a.countDown();
@@ -423,7 +431,7 @@ public class Link extends Service {
     stopped = true;
     active = false;
     status = "已停止";
-    mode = "";
+    mode = Mode.OFFLINE;
     disconnect();
     try {
       if (server != null) server.close();

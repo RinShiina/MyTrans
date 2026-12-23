@@ -48,10 +48,10 @@ later(0.2) {
       }
     }
     t?.onReady = { mode in
-      report(mode)
+      report(mode.rawValue)
       report("delta enabled: \(t!.deltaEnabled)")
       if let folder = ProcessInfo.processInfo.environment["BENCH"], let transfer {
-        guard mode == "USB 直连" else { exit(2) }
+        guard mode == .usb else { exit(2) }
         var i = 0
         let configs = [
           (32, 1), (256, 1), (256, 4), (64, 4), (64, 4), (256, 4), (256, 1), (32, 1), (256, 4),
@@ -105,7 +105,7 @@ later(0.2) {
         return
       }
       if let path = ProcessInfo.processInfo.environment["BT_SAMPLE"], let transfer {
-        guard mode == "蓝牙直连" else { exit(2) }
+        guard mode == .bluetooth else { exit(2) }
         var index = 0
         let windows = [1, 4, 4, 1, 1, 4]
         func run() {

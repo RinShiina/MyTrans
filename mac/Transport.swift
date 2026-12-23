@@ -14,6 +14,13 @@ func later(_ t: Double, _ block: @escaping () -> Void) {
   DispatchQueue.main.asyncAfter(deadline: .now() + t, execute: block)
 }
 
+// UI categories. Individual wireless paths stay inside negotiation.
+enum TransferMode: String {
+  case bluetooth = "蓝牙直连"
+  case wireless = "无线加速"
+  case usb = "USB 直连"
+}
+
 final class Fast {
   let conn: NWConnection
   let key: SymmetricKey
@@ -138,7 +145,7 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
   enum Stage { case opening, query, dial, negotiate, online, closed }
   var stage = Stage.opening
   var onState: ((String) -> Void)?
-  var onReady: ((String) -> Void)?
+  var onReady: ((TransferMode) -> Void)?
   var onFrame: ((UInt8, Data) -> Void)?
   var onEnd: ((String) -> Void)?
   var usb = false
@@ -278,7 +285,8 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
     fast?.failed = { [weak self] in self?.end("加速连接中断") }
     stage = .online
     bluetooth(0, Data([1, useFast ? 1 : 0])) { [weak self] in
-      self?.onReady?(useFast ? (self?.usb == true ? "USB 直连" : "Wi-Fi 加速") : "蓝牙直连")
+      guard let self else { return }
+      self.onReady?(useFast ? (self.usb ? .usb : .wireless) : .bluetooth)
     }
   }
   func send(_ type: UInt8, _ b: Data, _ done: @escaping () -> Void = {}) {

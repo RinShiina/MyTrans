@@ -53,7 +53,7 @@ final class Bench {
     link.usb = true
     link.onState = log
     link.onReady = { mode in
-      guard mode == "USB 直连" else { return self.stop(1, "USB unavailable") }
+      guard mode == .usb else { return self.stop(1, "USB unavailable") }
       log("id,policy,delay_ms,elapsed_ms,requested,repaired")
       self.begin()
     }

@@ -5,6 +5,20 @@ import SwiftUI
 
 struct Panel: View {
   @ObservedObject var m: Model
+
+  private var connectionHint: String {
+    switch m.mode {
+    case .bluetooth:
+      return "无需 Wi-Fi 就能传。想加速大文件，可让两端接入能互访的 Wi-Fi，再点「…」里的「重新连接」。"
+    case .wireless:
+      return "文件走现有 Wi-Fi，适合大文件。请保持两端网络互通，并开启蓝牙。"
+    case .usb:
+      return "文件走数据线，无需 Wi-Fi。适合大文件，请保持插线并开启蓝牙。"
+    case nil:
+      return "两端打开蓝牙并完成配对，在手机开启后台接收。没有 Wi-Fi 也能传。"
+    }
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
       HStack(spacing: 10) {
@@ -24,11 +38,16 @@ struct Panel: View {
             Text(m.name).font(.headline).lineLimit(1).truncationMode(.tail)
           }
           .menuStyle(.borderlessButton).fixedSize(horizontal: false, vertical: true)
-          HStack(spacing: 5) {
-            Circle().fill(m.connected ? Color.green : .secondary).frame(width: 6, height: 6)
-            Text(m.connected ? m.mode : m.state).font(.caption).foregroundStyle(.secondary)
-              .lineLimit(1)
+          Button {
+            m.showConnection.toggle()
+          } label: {
+            HStack(spacing: 5) {
+              Circle().fill(m.connected ? Color.green : .secondary).frame(width: 6, height: 6)
+              Text(m.mode?.rawValue ?? m.state).lineLimit(1)
+              Image(systemName: m.showConnection ? "chevron.up" : "chevron.down").imageScale(.small)
+            }.font(.caption).foregroundStyle(.secondary).contentShape(Rectangle())
           }
+          .buttonStyle(.plain).help("查看连接条件")
         }
         Spacer(minLength: 0)
         Menu {
@@ -57,6 +76,10 @@ struct Panel: View {
           Image(systemName: "ellipsis.circle").font(.system(size: 17))
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+      }
+      if m.showConnection {
+        Text(connectionHint).font(.callout).foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
       }
       HStack(spacing: 8) {
         TextField("写点文字…", text: $m.draft, axis: .vertical).textFieldStyle(.plain).lineLimit(1...5)
@@ -107,7 +130,7 @@ struct Panel: View {
           }.buttonStyle(.plain).help("接收目录")
         }
       }
-    }.padding(18).frame(width: 328)
+    }.padding(18).frame(width: 328).onDisappear { m.showConnection = false }
   }
 }
 

@@ -5,7 +5,8 @@ import SwiftUI
 final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   @Published var devices = [IOBluetoothDevice]()
   @Published var name = "选择手机"
-  @Published var mode = ""
+  @Published var mode: TransferMode?
+  @Published var showConnection = false
   @Published var state = "请先在系统蓝牙中配对"
   @Published var latest = ""
   @Published var fallback = [URL]()
@@ -24,7 +25,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   var lastUSBCheck = Date.distantPast
   var feedback: (String) -> Void = { _ in }
   var open: (() -> Void)?
-  var connected: Bool { !mode.isEmpty }
+  var connected: Bool { mode != nil }
   func isPeer(_ dev: IOBluetoothDevice) -> Bool {
     guard let address, let raw = dev.addressString else { return false }
     return raw.filter(\.isHexDigit).lowercased() == address.filter(\.isHexDigit).lowercased()
@@ -66,7 +67,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
     link?.end("")
     transfer = nil
     link = nil
-    mode = ""
+    mode = nil
   }
   func tick() {
     guard address != nil, !checking, transfer?.busy != true else { return }
@@ -154,7 +155,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
       self.epoch += 1
       self.transfer = nil
       self.link = nil
-      self.mode = ""
+      self.mode = nil
       self.state = busy ? "连接中断，请检查传输结果" : why
       if self.resume != nil {
         self.state = "连接中断 · 等待自动续传"
@@ -193,7 +194,7 @@ final class Model: NSObject, ObservableObject, NSSharingServiceDelegate {
   func send(_ items: [Item], direct: Bool = false) {
     if items.isEmpty { return }
     if connected {
-      if !direct && mode == "蓝牙直连" && resume == nil {
+      if !direct && mode == .bluetooth && resume == nil {
         let urls = items.compactMap { item -> URL? in
           if case .file(let url) = item { return url }
           return nil

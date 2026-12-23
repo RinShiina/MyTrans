@@ -16,7 +16,7 @@ import java.util.*;
 
 public class Main extends Activity {
   LinearLayout box;
-  TextView state, device, copy, send, files, stop;
+  TextView state, connectionHint, device, copy, send, files, stop;
   boolean triedSystem, waiting;
   EditText field;
   SharedPreferences prefs;
@@ -91,6 +91,14 @@ public class Main extends Activity {
     device.setOnClickListener(v -> choose());
     device.setPadding(0, dp(8), 0, dp(8));
     state = row("", 14, muted, 0);
+    state.setMinHeight(dp(44));
+    state.setGravity(Gravity.CENTER_VERTICAL);
+    connectionHint = row("", 14, muted, 0);
+    connectionHint.setVisibility(View.GONE);
+    state.setOnClickListener(v -> {
+      connectionHint.setVisibility(connectionHint.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+      drawConnection();
+    });
     field = new EditText(this);
     field.setHint("输入或粘贴文字");
     field.setHintTextColor(muted);
@@ -102,7 +110,7 @@ public class Main extends Activity {
     field.setId(100);
     field.setBackground(shape(soft));
     field.setPadding(dp(18), dp(18), dp(18), dp(18));
-    add(field, 30);
+    add(field, 16);
     send = button("发送文字", true, this::submit);
     files =
         button(
@@ -280,7 +288,7 @@ public class Main extends Activity {
     for (BluetoothDevice d : devices) names.add(d.getName() + " · " + d.getAddress().substring(12));
     names.add("在系统蓝牙中配对");
     if (prefs.contains("peer")) names.add("移除当前设备");
-    names.add((prefs.getBoolean("fast", true) ? "关闭" : "开启") + " Wi-Fi 加速");
+    names.add((prefs.getBoolean("fast", true) ? "关闭" : "开启") + Link.Mode.WIRELESS.label);
     new AlertDialog.Builder(this)
         .setTitle("选择已配对的设备")
         .setItems(
@@ -329,16 +337,37 @@ public class Main extends Activity {
     startForegroundService(new Intent(this, Link.class));
   }
 
+  void drawConnection() {
+    Link.Mode mode = Link.mode;
+    boolean expanded = connectionHint.getVisibility() == View.VISIBLE;
+    String status = !prefs.contains("peer") ? "先在系统蓝牙中配对，再点上方选择"
+        : (mode == Link.Mode.OFFLINE ? "" : mode.label + "   ") + Link.status;
+    state.setText(status + (expanded ? "  ⌃" : "  ⌄"));
+    if (!expanded) return;
+    switch (mode) {
+      case USB:
+        connectionHint.setText("文件走数据线，无需 Wi-Fi。适合大文件，请保持插线并开启蓝牙。");
+        break;
+      case WIRELESS:
+        connectionHint.setText("文件走现有 Wi-Fi，适合大文件。请保持两端网络互通，并开启蓝牙。");
+        break;
+      case BLUETOOTH:
+        connectionHint.setText(prefs.getBoolean("fast", true)
+            ? "无需 Wi-Fi 就能传。想加速大文件，可让两端接入能互访的 Wi-Fi，再在 Mac 上点「重新连接」。"
+            : "无需 Wi-Fi 就能传。无线加速已关闭，点上方设备名可以开启。");
+        break;
+      case OFFLINE:
+        connectionHint.setText("两端打开蓝牙并完成配对，在手机开启后台接收。没有 Wi-Fi 也能传。");
+    }
+  }
+
   void draw() {
     device.setText(prefs.getString("name", "选择电脑") + "  ⌄");
-    state.setText(
-        !prefs.contains("peer")
-            ? "先在系统蓝牙中配对，再点上方选择"
-            : (Link.mode.isEmpty() ? "" : Link.mode + "   ") + Link.status);
+    drawConnection();
     copy.setVisibility(Link.last.isEmpty() ? View.GONE : View.VISIBLE);
     stop.setText(Link.active ? "停止后台接收" : "开启后台接收");
     stop.setVisibility(prefs.contains("peer") ? View.VISIBLE : View.GONE);
-    if (waiting && !Link.mode.isEmpty()) {
+    if (waiting && Link.mode != Link.Mode.OFFLINE) {
       waiting = false;
       send.setEnabled(true);
       send.post(
@@ -368,7 +397,7 @@ public class Main extends Activity {
       choose();
       return;
     }
-    if (!Link.active || Link.mode.isEmpty()) {
+    if (!Link.active || Link.mode == Link.Mode.OFFLINE) {
       if (!Link.active) start();
       waiting = true;
       send.setEnabled(false);
@@ -384,7 +413,7 @@ public class Main extends Activity {
           20000);
       return;
     }
-    if (!items.isEmpty() && !triedSystem && Link.mode.equals("蓝牙直连")) {
+    if (!items.isEmpty() && !triedSystem && Link.mode == Link.Mode.BLUETOOTH) {
       send.setEnabled(false);
       new Thread(
               () -> {
@@ -393,11 +422,11 @@ public class Main extends Activity {
                     () -> {
                       send.setEnabled(true);
                       if (!hasWindowFocus() || isFinishing() || isDestroyed()) return;
-                      if (Link.mode.isEmpty()) {
+                      if (Link.mode == Link.Mode.OFFLINE) {
                         state.setText("连接已断开，请重新发送");
                         return;
                       }
-                      if (large && Link.mode.equals("蓝牙直连") && quickShare()) return;
+                      if (large && Link.mode == Link.Mode.BLUETOOTH && quickShare()) return;
                       sendDirect();
                     });
               },

@@ -25,6 +25,7 @@ import org.json.JSONObject;
 
 // Standalone lab. Only the bonded Mac receives the one-use credentials over RFCOMM.
 public class Runner extends Instrumentation {
+  static final UUID LAB_ID = UUID.fromString("60737216-ab7c-4375-9da8-39a087078149");
   final Bundle report = new Bundle();
   Bundle args;
   WifiP2pManager manager;
@@ -60,7 +61,7 @@ public class Runner extends Instrumentation {
       Handler timer = new Handler(Looper.getMainLooper());
       for (int attempt = 1; attempt <= 3; attempt++) {
         report.putInt("dialAttempts", attempt);
-        BluetoothSocket link = device.createRfcommSocketToServiceRecord(Wire.ID);
+        BluetoothSocket link = device.createRfcommSocketToServiceRecord(LAB_ID);
         Runnable timeout = () -> {
           try { link.close(); } catch (IOException ignored) {}
         };
@@ -87,7 +88,7 @@ public class Runner extends Instrumentation {
       BluetoothAdapter adapter = getTargetContext().getSystemService(BluetoothManager.class).getAdapter();
       boolean dial = "phone".equals(args.getString("initiator"));
       try (BluetoothServerSocket server = dial ? null :
-              adapter.listenUsingRfcommWithServiceRecord("MyTrans Direct Lab", Wire.ID);
+              adapter.listenUsingRfcommWithServiceRecord("MyTrans Direct Lab", LAB_ID);
           BluetoothSocket socket = dial ? dialMac(adapter) : server.accept(30000)) {
         stage = "peer";
         if (!matches(socket.getRemoteDevice())) throw new IOException();

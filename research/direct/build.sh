@@ -20,4 +20,4 @@ if [[ ${1:-} != --mac-only ]]; then
     key="$HOME/Library/Application Support/MyTrans/signing"
     apksigner sign --ks "$key/phone.p12" --ks-pass "file:$key/password" "$out/direct.apk"
 fi
-swiftc -swift-version 5 -O mac/Transport.swift mac/USB.swift research/direct/{main,Reverse,Offers,Incoming,DirectState}.swift -o "$out/probe"
+swiftc -swift-version 5 -O mac/Transport.swift mac/USB.swift research/direct/{main,Reverse,Offers,Incoming,DirectState,LinkEvents}.swift -o "$out/probe"

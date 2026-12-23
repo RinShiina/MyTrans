@@ -2,6 +2,34 @@
 
 两台设备通过蓝牙交换临时网络参数，手机创建 Wi-Fi Direct 组，Mac 作为普通 Wi-Fi 客户端加入。无需共同路由器或手动开热点。当前 Mac 只有一个可用的普通 Wi-Fi 接口，加入临时组时会离开原网络。日常客户端采用了蓝牙发现优化，未启用自动切网。
 
+## 为什么现在仍要保留两条直连路径
+
+**在这对设备、当前系统和现有普通应用可用的接口下，Wi-Fi Direct 不能全面替代 AWDL。** 一个反例就足够。Mac 只靠原路由器上网，需要让已有会话继续响应，现网无法直传，手机可以保持快速分享面板并暂时离开自己的 Wi-Fi。该场景下，AWDL 两轮完成双向传输，Mac 都保住了原网络。Direct 即便成功传完，也会让 Mac 离开原网络。
+
+### 为什么调信道和传输协议解决不了这个反例
+
+1. [Android 组主](https://developer.android.com/reference/android/net/wifi/p2p/WifiP2pManager#createGroup(android.net.wifi.p2p.WifiP2pManager.Channel,android.net.wifi.p2p.WifiP2pManager.ActionListener))允许普通客户端加入。当前 Mac 用普通 Wi-Fi 客户端连接手机创建的独立接入点，原路由器和手机是两个不同的接入点。
+2. 在这里用到的传统单站点关联模型下，一个逻辑客户端同一时刻关联一个接入点。[IEEE 工作组对关联规则的讨论](https://www.ieee802.org/11/email/stds-802-11-tgbe/msg01990.html)解释了该约束。同频只能改变无线电的工作条件，无法把两个接入点合为同一关联。要同时维持两条关联，需要第二个可用的逻辑客户端，或者专门的并行对等能力。[双 STA](https://source.android.com/docs/core/connect/wifi-sta-sta-concurrency)说明单块硬件也可能实现并发。
+3. [Apple 的 macOS Wi-Fi 配置接口](https://developer.apple.com/documentation/networkextension/wi-fi-configuration)指向 CoreWLAN。本机 CoreWLAN 只列出一个普通接口。它能扫到手机创建的 80 MHz 组，同时检查其他现存接口，三个没有可用信道和扫描结果，一个没有匹配的 CoreWLAN 接口。系统列出的可克隆接口类型也没有普通 Wi-Fi 客户端。
+4. 反向建组也需要 Mac 能充当标准组主。[CoreWLAN 的 IBSS](https://developer.apple.com/documentation/corewlan/cwinterface/startibssmode%28withssid%3Asecurity%3Achannel%3Apassword%3A%29)创建的是 ad-hoc 网络，已经弃用。[互联网共享](https://support.apple.com/en-ie/guide/mac-help/mchlp1540/27/mac/27)没有提供普通应用在同一 Wi-Fi 上保留上游并发起标准组主协商的接口。换用有线上游、增加网卡或要求同一个路由器都会改变外部条件。没有开启互联网共享或更改系统网络配置来模拟这种能力。
+
+该结论针对当前能用的关联方式。若以后系统开放第二个客户端或标准并发组主，应重测。两端都必须保持原 Wi-Fi 时，这两种直连都没有通过本次验证。没有原网络要保留时，Direct 仍有独立建组、免面板的优势。
+
+### 同一条 HTTPS 连接的对照
+
+两台设备使用独立的实验蓝牙服务，由手机发起连接。每轮开始前向本仓库主页发出 HTTPS HEAD 请求并确认返回 200。开始传输后继续在同一条 TLS 连接上发请求，关闭自动重连，单次等待上限 2 秒。另采样原 Wi-Fi 接口的 IPv4 地址、默认路由和 CoreWLAN 事件。成功轮次双向各 32 MiB，通过 SHA-256 校验。
+
+| Direct 前手机频率 | 路径 | 传输期间保留 Mac 原地址的采样 | 原 HTTPS 连接 | 原默认路径离开时长 | 数据结果 |
+|---|---|---:|---|---:|---|
+| 第一组，5825 MHz | Direct，165 信道 | 0/47 | 请求超时 | 11.74 秒 | 双向通过 |
+| 第一组 | AWDL | 22/22 | 3 次 200，结束后仍为 200 | 未观测到变化 | 双向通过 |
+| 第二组，5300 MHz | Direct，149 信道 | 0/46 | 请求超时 | 11.50 秒 | 上传超时 |
+| 第二组 | AWDL | 19/19 | 3 次 200，最后一次在传完后返回，随后复查仍为 200 | 未观测到变化 | 双向通过 |
+
+- 两轮 Direct 在握手前都各收到 2 次链路、2 次 BSSID 和 3 次 SSID 变化通知，手机保留了原 Wi-Fi。两轮 AWDL 都未收到这三类事件，对等接口接收计数增加约 34.5 和 34.6 MiB，手机暂时离开原 Wi-Fi，退出面板后重连。计数包含其他流量。
+- 两端都在 5300 MHz 时，显式同频建组被系统拒绝，未返回具体原因。自动选频改用 5745 MHz。另有一次未关联成功、两次对等测试蓝牙握手失败，都没有传输样本。外网基线超时的尝试未启动传输。表中数据用于验证保网反例，不用于估算成功率或比较速度。
+- HTTPS 源地址与 Wi-Fi 原 IPv4 不同，测试沿用系统路由。超时表示这次请求没有及时完成，不能推断 TCP 一定被重置。网卡采样和链路事件独立于 HTTPS 观察。缺少事件也不能排除采样间隔内的短暂波动。
+
 ## 保留 Mac 上网连接的实验
 
 在这对设备上，打开三星快速分享面板会出现一个带链路本地 IPv6 的无线接口。Mac 可以通过 `awdl0` 和 Network.framework 的 `includePeerToPeer` 与它建立 TCP 连接。面板保持打开，无需在里面选设备或发送文件。MyTrans 通过配对蓝牙交换接口地址、端口和一次性密钥，独立完成 AES-GCM 握手、传输和双向校验。USB 调试负责启动和观察实验。没有给 Mac 加入第二个普通 Wi-Fi 网络。
@@ -124,13 +152,12 @@
 
 ## 复现
 
-先按仓库说明准备构建环境和签名，确保两端已完成 MyTrans 配对，测试手机为 Android 13 或更高版本且支持 Wi-Fi Direct。保持 Wi-Fi 和蓝牙开启。测试独占原服务 UUID，先退出 Mac 菜单栏应用，确认无活动传输，暂停普通手机客户端。
+先按仓库说明准备构建环境和签名，确保两端已完成 MyTrans 配对，测试手机为 Android 13 或更高版本且支持 Wi-Fi Direct。保持 Wi-Fi 和蓝牙开启。实验使用独立的服务 UUID，可以保留两端日常客户端。切网前确认没有正在传输的任务。
 
 ```sh
 ./research/direct/build.sh
 adb=.build/adb/platform-tools/adb
 "$adb" -d install --no-incremental --user 0 -r -g .build/direct/direct.apk
-"$adb" -d shell am force-stop --user 0 my.trans
 ./research/direct/run.sh --scan
 ```
 
@@ -166,13 +193,22 @@ PHONE_IF=mosey0 WIFI_POLICY=scan python3 research/direct/observe.py --peer
 PHONE_IF=mosey0 WIFI_POLICY=scan-visible python3 research/direct/observe.py --peer
 ```
 
-自动选路可以直接运行，也可先打开快速分享面板来验证已有的对等链路。按本机实际接口名调整 `PHONE_IF` 和 `MAC_IF`。默认 Mac 发起蓝牙连接，设置 `BT_INIT=phone` 可反向连接。若需在蓝牙连接后手动打开面板，设置 `AUTO_DELAY=3` 给操作留出时间，默认不等待。
+自动选路可以直接运行，也可先打开快速分享面板来验证已有的对等链路。按本机实际接口名调整 `PHONE_IF` 和 `MAC_IF`。实验默认由手机发起蓝牙连接，设置 `BT_INIT=mac` 可反向连接。若需在蓝牙连接后手动打开面板，设置 `AUTO_DELAY=3` 给操作留出时间，默认不等待。
 
 ```sh
 python3 research/direct/observe.py --auto
 BT_INIT=phone PHONE_IF=mosey0 MAC_IF=awdl0 python3 research/direct/observe.py --auto
 swiftc -swift-version 5 research/direct/{Offers,DirectState,tests/main}.swift -o .build/direct/offers
 .build/direct/offers
+```
+
+### 复现保网对照
+
+以下命令会访问 GitHub 仓库主页，不发送文件、身份凭据或设备标识。第一条会临时切换 Mac 网络。第二条按前文提示打开手机快速分享面板并保持到双向校验结束，可能暂时断开手机 Wi-Fi。每轮结束后确认两端原网络已恢复再继续。星号表示响应在传输窗口外返回，退出码表示传输测试结果，保网情况单独看采样和请求结果。
+
+```sh
+python3 -B research/direct/continuity.py --join
+PHONE_IF=mosey0 python3 -B research/direct/continuity.py --peer
 ```
 
 ### 复现 Wi-Fi Direct 切网
@@ -189,7 +225,4 @@ swiftc -swift-version 5 research/direct/{Offers,DirectState,tests/main}.swift -o
 
 ```sh
 "$adb" -d uninstall --user 0 my.trans.direct
-"$adb" -d shell am start --user 0 -n my.trans/.Main
 ```
-
-最后重新打开日常 Mac 客户端。

@@ -46,7 +46,11 @@ struct Credentials: Decodable {
   let offer: Data
   let freq: Int
 }
-let bt = Transport(phone, fast: false)
+let events = ProcessInfo.processInfo.environment["MONITOR_LINK"] == "1"
+  ? wifi.interfaceName.map(LinkEvents.init) : nil
+events?.start()
+let labID = UUID(uuidString: "60737216-ab7c-4375-9da8-39a087078149")!
+let bt = Transport(phone, fast: false, serviceUUID: labID)
 let incoming = ProcessInfo.processInfo.environment["BT_INIT"] == "phone" ? Incoming(bt) : nil
 var reverse: Reverse?
 var fast: Fast?

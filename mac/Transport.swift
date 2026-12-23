@@ -153,9 +153,11 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
   private(set) var deltaEnabled = false
   var localPort: UInt16?
   let allowFast: Bool
-  init(_ dev: IOBluetoothDevice, fast: Bool) {
+  private let serviceUUID: UUID
+  init(_ dev: IOBluetoothDevice, fast: Bool, serviceUUID: UUID = uuid) {
     device = dev
     allowFast = fast
+    self.serviceUUID = serviceUUID
   }
   func start() {
     onState?("正在连接")
@@ -174,7 +176,7 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
     if status == 0 { query() } else { end("等待手机上线") }
   }
   var serviceID: IOBluetoothSDPUUID {
-    var u = uuid.uuid
+    var u = serviceUUID.uuid
     return IOBluetoothSDPUUID(data: withUnsafeBytes(of: &u) { Data($0) })
   }
   private var targeted = false

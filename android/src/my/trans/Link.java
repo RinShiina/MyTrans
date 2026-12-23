@@ -107,16 +107,33 @@ public class Link extends Service {
       return START_NOT_STICKY;
     }
     if (i != null && SEND.equals(i.getAction())) {
-      Wire w = wire;
+      Wire initial = wire;
       sender.execute(
           () -> {
+            Wire w = initial;
             try {
               if (w == null || wire != w) throw new IOException("尚未连接");
               long reused = 0;
               ClipData files = i.getClipData();
               if (files != null) {
-                for (int j = 0; j < files.getItemCount(); j++)
-                  reused += send(w, files.getItemAt(j).getUri(), null);
+                for (int j = 0; j < files.getItemCount(); j++) {
+                  Uri uri = files.getItemAt(j).getUri();
+                  try {
+                    reused += send(w, uri, null);
+                  } catch (IOException error) {
+                    if (!w.interruptedWrite || stopped) throw error;
+                    if (w == wire) disconnect();
+                    show("连接中断 · 等待自动续传");
+                    long deadline = SystemClock.elapsedRealtime() + 45000;
+                    while (!stopped
+                        && (wire == null || wire == w)
+                        && SystemClock.elapsedRealtime() < deadline) Thread.sleep(150);
+                    Wire next = wire;
+                    if (stopped || next == null || next == w || !next.deltaEnabled) throw error;
+                    w = next;
+                    reused += send(w, uri, null);
+                  }
+                }
               } else send(w, null, i.getByteArrayExtra("text"));
               show("已发送" + reuseStatus(reused));
             } catch (Exception ex) {
@@ -129,6 +146,8 @@ public class Link extends Service {
   }
 
   void listen() {
+    PartialFiles partials = new PartialFiles(this);
+    partials.sweep(null, null);
     while (!stopped) {
       try (BluetoothServerSocket ss =
           getSystemService(BluetoothManager.class)
@@ -184,7 +203,7 @@ public class Link extends Service {
               connected.deltaEnabled = delta;
               wire = connected;
               show("已连接");
-              receive(wire);
+              receive(wire, partials);
             } finally {
               Wire old = wire;
               wire = null;
@@ -263,9 +282,11 @@ public class Link extends Service {
     }
   }
 
-  void receive(Wire w) throws Exception {
+  void receive(Wire w, PartialFiles partials) throws Exception {
     ContentResolver cr = getContentResolver();
     Uri pending = null;
+    String transferKey = null;
+    boolean recoverable = false;
     OutputStream dst = null;
     MessageDigest hash = MessageDigest.getInstance("SHA-256");
     long count = 0, size = 0, reused = 0;
@@ -301,6 +322,8 @@ public class Link extends Service {
             if (w.type == Wire.DELTA && !w.canDelta(size)) throw new IOException("不支持增量传输");
             reused = 0;
             count = 0;
+            recoverable = false;
+            transferKey = null;
             hash.reset();
             text = w.type == Wire.TEXT;
             if (text) dst = new ByteArrayOutputStream();
@@ -319,7 +342,9 @@ public class Link extends Service {
                       ? MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
                       : MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
               if (w.type == Wire.DELTA) {
-                byte[] manifest = previous.find(this, collection, folder, name);
+                transferKey = PartialFiles.key(address, size, name);
+                Uri partial = partials.sweep(transferKey, null);
+                byte[] manifest = previous.find(this, collection, folder, name, partial);
                 w.frame(Wire.MANIFEST, manifest);
               }
               ContentValues v = new ContentValues();
@@ -331,6 +356,10 @@ public class Link extends Service {
               v.put(MediaStore.MediaColumns.IS_PENDING, 1);
               pending = cr.insert(collection, v);
               if (pending == null) throw new IOException();
+              if (transferKey != null) {
+                partials.track(pending, transferKey);
+                recoverable = true;
+              }
               dst = cr.openOutputStream(pending);
               if (dst == null) throw new IOException();
             }
@@ -344,6 +373,7 @@ public class Link extends Service {
             progress("接收", count, size);
             break;
           case Wire.END:
+            recoverable = false;
             if (dst == null
                 || (size >= 0 && count != size)
                 || !MessageDigest.isEqual(hash.digest(), b)) throw new IOException();
@@ -358,6 +388,7 @@ public class Link extends Service {
               v.put(MediaStore.MediaColumns.IS_PENDING, 0);
               if (cr.update(pending, v, null, null) != 1) throw new IOException();
               pending = null;
+              if (transferKey != null) partials.sweep(null, transferKey);
               show("已保存 · " + name + reuseStatus(reused));
             }
             dst = null;
@@ -373,7 +404,10 @@ public class Link extends Service {
           dst.close();
         } catch (IOException ignored) {
         }
-      if (pending != null) cr.delete(pending, null, null);
+      if (pending != null) {
+        if (!recoverable) partials.discard(pending);
+        if (transferKey != null) partials.sweep(null, null);
+      }
     }
   }
 

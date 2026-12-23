@@ -27,8 +27,26 @@ later(0.2) {
     report("usb: \(t!.usb)")
     t?.onState = report
     transfer = Transfer(t!)
-    transfer?.status = report
-    transfer?.received = { item in report("received " + item.name) }
+    var interrupted = false
+    transfer?.status = { status in
+      report(status)
+      if let str = ProcessInfo.processInfo.environment["STOP_PERCENT"], let cutoff = Int(str),
+        status.hasSuffix("%"), let percent = Int(status.filter(\.isNumber)), percent >= cutoff,
+        !interrupted
+      {
+        interrupted = true
+        DispatchQueue.main.async { t?.end("intentional disconnect") }
+      }
+    }
+    transfer?.received = { item in
+      report("received, reused bytes: \(transfer?.receivedReuse ?? 0)")
+      if CommandLine.arguments.contains("--receive-once") {
+        later(0.5) {
+          t?.clearPort()
+          later(0.4) { exit(0) }
+        }
+      }
+    }
     t?.onReady = { mode in
       report(mode)
       report("delta enabled: \(t!.deltaEnabled)")
@@ -123,7 +141,7 @@ later(0.2) {
     }
     t?.onEnd = { why in
       report(why)
-      exit(1)
+      later(0.4) { exit(interrupted ? 0 : 1) }
     }
     t?.start()
   } else {

@@ -17,6 +17,7 @@ import java.util.*;
 public class Main extends Activity {
   LinearLayout box;
   TextView state, device, copy, send, files, stop;
+  boolean triedSystem, waiting;
   EditText field;
   SharedPreferences prefs;
   boolean sharing;
@@ -166,6 +167,9 @@ public class Main extends Activity {
     }
     if (!items.isEmpty()) {
       field.setVisibility(View.GONE);
+      triedSystem = false;
+      files.setBackground(null);
+      files.setTextColor(muted);
       files.setText("取消选择");
       files.setOnClickListener(
           v -> {
@@ -173,6 +177,70 @@ public class Main extends Activity {
             else recreate();
           });
       send.setText("发送 " + items.size() + " 个文件");
+    }
+  }
+
+  private static final String QUICK_SHARE = "com.samsung.android.app.sharelive";
+
+  private ClipData selectedFiles() {
+    ClipData clip = ClipData.newRawUri("MyTrans", items.get(0));
+    for (int n = 1; n < items.size(); n++) clip.addItem(new ClipData.Item(items.get(n)));
+    return clip;
+  }
+
+  private Intent shareIntent() {
+    boolean single = items.size() == 1;
+    String mime = null;
+    try {
+      for (Uri uri : items) {
+        String type = getContentResolver().getType(uri);
+        if (type == null || (mime != null && !mime.equals(type))) {
+          mime = "*/*";
+          break;
+        }
+        mime = type;
+      }
+    } catch (RuntimeException e) {
+      mime = "*/*";
+    }
+    Intent share =
+        new Intent(single ? Intent.ACTION_SEND : Intent.ACTION_SEND_MULTIPLE)
+            .setPackage(QUICK_SHARE)
+            .setType(mime)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+    share.setClipData(selectedFiles());
+    if (single) share.putExtra(Intent.EXTRA_STREAM, items.get(0));
+    else share.putParcelableArrayListExtra(Intent.EXTRA_STREAM, new ArrayList<>(items));
+    return share;
+  }
+
+  private boolean largeBatch() {
+    long remaining = 8L << 20;
+    for (Uri uri : items) {
+      try (android.database.Cursor cursor =
+          getContentResolver()
+              .query(uri, new String[] {android.provider.OpenableColumns.SIZE}, null, null, null)) {
+        if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0)) {
+          remaining -= Math.max(0, cursor.getLong(0));
+          if (remaining <= 0) return true;
+        }
+      } catch (RuntimeException ignored) {
+      }
+    }
+    return false;
+  }
+
+  // Keep the selection available on return: a second explicit tap uses MyTrans.
+  private boolean quickShare() {
+    try {
+      Intent share = shareIntent();
+      if (share.resolveActivity(getPackageManager()) == null) return false;
+      startActivity(share);
+      triedSystem = true;
+      send.setText("仍用 MyTrans 发送");
+      return true;
+    } catch (ActivityNotFoundException | SecurityException e) {
+      return false;
     }
   }
 
@@ -194,6 +262,8 @@ public class Main extends Activity {
   }
 
   void choose() {
+    waiting = false;
+    send.setEnabled(true);
     if (!permitted()) {
       requestPermissions(
           Build.VERSION.SDK_INT >= 33
@@ -268,6 +338,14 @@ public class Main extends Activity {
     copy.setVisibility(Link.last.isEmpty() ? View.GONE : View.VISIBLE);
     stop.setText(Link.active ? "停止后台接收" : "开启后台接收");
     stop.setVisibility(prefs.contains("peer") ? View.VISIBLE : View.GONE);
+    if (waiting && !Link.mode.isEmpty()) {
+      waiting = false;
+      send.setEnabled(true);
+      send.post(
+          () -> {
+            if (hasWindowFocus()) submit();
+          });
+    }
   }
 
   public void onResume() {
@@ -279,19 +357,58 @@ public class Main extends Activity {
   }
 
   public void onPause() {
+    waiting = false;
+    send.setEnabled(true);
     Link.refresh = null;
     super.onPause();
   }
 
   void submit() {
-    if (!Link.active) {
-      start();
+    if (!prefs.contains("peer") || !permitted()) {
+      choose();
       return;
     }
-    if (Link.mode.isEmpty()) {
-      toast("等待电脑连接");
+    if (!Link.active || Link.mode.isEmpty()) {
+      if (!Link.active) start();
+      waiting = true;
+      send.setEnabled(false);
+      state.setText("正在连接…");
+      send.postDelayed(
+          () -> {
+            if (waiting) {
+              waiting = false;
+              send.setEnabled(true);
+              state.setText("未连上，请检查电脑端");
+            }
+          },
+          20000);
       return;
     }
+    if (!items.isEmpty() && !triedSystem && Link.mode.equals("蓝牙直连")) {
+      send.setEnabled(false);
+      new Thread(
+              () -> {
+                boolean large = largeBatch();
+                runOnUiThread(
+                    () -> {
+                      send.setEnabled(true);
+                      if (!hasWindowFocus() || isFinishing() || isDestroyed()) return;
+                      if (Link.mode.isEmpty()) {
+                        state.setText("连接已断开，请重新发送");
+                        return;
+                      }
+                      if (large && Link.mode.equals("蓝牙直连") && quickShare()) return;
+                      sendDirect();
+                    });
+              },
+              "File sizes")
+          .start();
+      return;
+    }
+    sendDirect();
+  }
+
+  private void sendDirect() {
     Intent i = new Intent(this, Link.class).setAction(Link.SEND);
     if (items.isEmpty()) {
       String s = field.getText().toString();
@@ -306,9 +423,7 @@ public class Main extends Activity {
       }
       i.putExtra("text", s.getBytes(java.nio.charset.StandardCharsets.UTF_8));
     } else {
-      ClipData clip = ClipData.newRawUri("MyTrans", items.get(0));
-      for (int j = 1; j < items.size(); j++) clip.addItem(new ClipData.Item(items.get(j)));
-      i.setClipData(clip);
+      i.setClipData(selectedFiles());
       i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
     }
     startService(i);

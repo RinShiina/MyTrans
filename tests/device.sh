@@ -8,7 +8,7 @@ mkdir -p "$dir/MacOS" "$dir/Resources"
 cp mac/Info.plist "$dir/"
 adb="${ADB_PATH:-$PWD/.build/adb/platform-tools/adb}"
 if [[ -x "$adb" ]]; then cp "$adb" "$dir/Resources/adb"; fi
-swiftc -O -swift-version 5 mac/{Transport,Transfer,USB,BlockCodec,Delta}.swift tests/main.swift -o "$dir/MacOS/MyTrans"
+swiftc -O -swift-version 5 mac/{Transport,Transfer,USB,BlockCodec,Delta,PartialStore}.swift tests/main.swift -o "$dir/MacOS/MyTrans"
 codesign -f -s - "$dir/.."
 if [[ "${1:-}" == "--bench" ]]; then
     export BENCH="$PWD/.build/bench"

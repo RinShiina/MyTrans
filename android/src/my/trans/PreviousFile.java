@@ -17,7 +17,11 @@ final class PreviousFile implements Closeable {
   private FileInputStream file;
   private long size;
 
-  byte[] find(Context context, Uri collection, String folder, String name) {
+  byte[] find(Context context, Uri collection, String folder, String name, Uri partial) {
+    if (partial != null) {
+      byte[] prefix = load(context, partial, true);
+      if (prefix.length > 0) return prefix;
+    }
     String owner = context.getPackageName();
     String[] fields = {
       MediaColumns._ID,
@@ -50,11 +54,20 @@ final class PreviousFile implements Closeable {
             || !owner.equals(c.getString(3))) return new byte[0];
         uri = ContentUris.withAppendedId(collection, c.getLong(0));
       }
+      return load(context, uri, false);
+    } catch (RuntimeException ignored) {
+      return new byte[0];
+    }
+  }
+
+  private byte[] load(Context context, Uri uri, boolean partial) {
+    try {
       ParcelFileDescriptor fd = context.getContentResolver().openFileDescriptor(uri, "r");
       if (fd == null) return new byte[0];
       file = new ParcelFileDescriptor.AutoCloseInputStream(fd);
       FileChannel channel = file.getChannel();
       size = channel.size();
+      if (partial) size -= size % Delta.BLOCK_SIZE;
       if (size > 0 && size <= Wire.DELTA_MAX) return Delta.manifest(channel, size);
     } catch (IOException | RuntimeException ignored) {
       // Unavailable files and unseekable providers fall back to a full transfer.

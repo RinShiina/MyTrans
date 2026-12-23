@@ -16,6 +16,9 @@ final class Wire {
   static final int PACKED = 6, DELTA = 7, MANIFEST = 8, REFERENCE = 9;
   static final int CAP_DELTA = 0x40, DELTA_MAX = 1 << 30;
   boolean deltaEnabled;
+  // Only a broken data write is replayable. After END an ACK may have been lost.
+  boolean interruptedWrite;
+  private boolean resumable;
   private volatile CompletableFuture<byte[]> expectedManifest;
   static final int LIMIT = 262144, TEXT_LIMIT = 512 * 1024;
   final DataInputStream in;
@@ -54,6 +57,16 @@ final class Wire {
   }
 
   synchronized void write(int type, byte[] bytes, int count) throws IOException {
+    try {
+      emit(type, bytes, count);
+    } catch (IOException e) {
+      if (resumable && (type == CHUNK || type == PACKED || type == REFERENCE))
+        interruptedWrite = true;
+      throw e;
+    }
+  }
+
+  private void emit(int type, byte[] bytes, int count) throws IOException {
     if (key != null) {
       byte[] encrypted =
           crypt(
@@ -128,12 +141,14 @@ final class Wire {
   }
 
   long send(String name, long size, InputStream src, Progress progress) throws Exception {
+    interruptedWrite = false;
+    resumable = name != null && canDelta(size);
     ByteArrayOutputStream header = new ByteArrayOutputStream();
     new DataOutputStream(header).writeLong(size);
     if (name != null) header.write(name.getBytes(StandardCharsets.UTF_8));
     if (header.size() > 1024) throw new IOException("文件名太长");
     byte[] manifest = null;
-    if (name != null && canDelta(size)) manifest = requestManifest(header.toByteArray());
+    if (resumable) manifest = requestManifest(header.toByteArray());
     else frame(name == null ? TEXT : FILE, header.toByteArray());
 
     boolean compare = manifest != null && manifest.length > 0;

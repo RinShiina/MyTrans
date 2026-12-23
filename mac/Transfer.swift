@@ -20,6 +20,10 @@ private let receiptAttribute = "local.mytrans.received"
 private let maxText = 512 * 1024
 
 private final class Incoming {
+  private var partialKey: String?
+  private var invalid = false
+  private let store = PartialStore.shared
+  private(set) var resumed: Int64 = 0
   var tmp: URL?
   var dest: URL?
   var out: FileHandle?
@@ -27,6 +31,13 @@ private final class Incoming {
   var preparing = false
   func existingManifest() -> Data {
     guard let dest, size >= 1_048_576 && size <= maxDeltaSize else { return Data() }
+    if let partialKey, let tmp,
+      let (file, length) = store.previous(key: partialKey, excluding: tmp, size: size),
+      let list = try? Delta.manifest(file, size: length)
+    {
+      old = file
+      return list
+    }
     let fd = open(dest.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
     guard fd >= 0 else { return Data() }
     let f = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -50,12 +61,13 @@ private final class Incoming {
       throw Fault.protocolError
     }
     try append(data)
+    resumed += Int64(length)
   }
   var text = Data()
   var hash = SHA256()
   let size: Int64
   var count: Int64 = 0
-  init(_ isText: Bool, _ b: Data) throws {
+  init(_ isText: Bool, _ b: Data, peer: String?) throws {
     guard (8...1024).contains(b.count) else { throw Fault.protocolError }
     size = Int64(bitPattern: b.prefix(8).reduce(UInt64(0)) { $0 << 8 | UInt64($1) })
     guard size >= -1 else { throw Fault.protocolError }
@@ -69,6 +81,16 @@ private final class Incoming {
       ).joined(separator: "_")
       if name.hasPrefix(".") || name.isEmpty { name = "MyTrans" + name }
       dest = inbox.appendingPathComponent(name)
+      if let peer, !peer.isEmpty, (1_048_576...maxDeltaSize).contains(size) {
+        store.prune()
+        let key = store.key(peer: peer, header: b)
+        if let (url, handle) = try? store.start(key: key) {
+          partialKey = key
+          tmp = url
+          out = handle
+          return
+        }
+      }
       let u = inbox.appendingPathComponent(".\(UUID().uuidString).part")
       guard fm.createFile(atPath: u.path, contents: nil, attributes: [.posixPermissions: 0o600])
       else { throw Fault.protocolError }
@@ -89,6 +111,7 @@ private final class Incoming {
   }
   func finish(_ digest: Data) throws -> Item {
     guard count == size || size == -1, Data(hash.finalize()) == digest else {
+      invalid = true
       throw Fault.protocolError
     }
     if let tmp, let dest {
@@ -107,6 +130,7 @@ private final class Incoming {
       _ = setxattr(tmp.path, receiptAttribute, "1", 1, 0, 0)
       try fm.moveItem(at: tmp, to: u)
       self.tmp = nil
+      if let partialKey { store.prune(completed: partialKey) }
       return .file(u)
     }
     guard let s = String(data: text, encoding: .utf8) else { throw Fault.protocolError }
@@ -114,7 +138,31 @@ private final class Incoming {
   }
   deinit {
     try? out?.close()
-    if let tmp { try? FileManager.default.removeItem(at: tmp) }
+    guard let tmp else { return }
+    if partialKey == nil || invalid || count < PartialStore.block {
+      try? FileManager.default.removeItem(at: tmp)
+    } else {
+      store.prune()
+    }
+  }
+}
+
+struct FileRetry {
+  let batch: [Item]
+  let expires: TimeInterval
+  let source: FileHandle
+  let size: Int64
+  let modified: timespec
+  func valid() -> Bool {
+    guard ProcessInfo.processInfo.systemUptime < expires, case .file(let url) = batch.first else {
+      return false
+    }
+    var old = stat()
+    var current = stat()
+    return fstat(source.fileDescriptor, &old) == 0 && lstat(url.path, &current) == 0
+      && old.st_ino == current.st_ino && old.st_dev == current.st_dev && current.st_size == size
+      && current.st_mtimespec.tv_sec == modified.tv_sec
+      && current.st_mtimespec.tv_nsec == modified.tv_nsec
   }
 }
 
@@ -126,6 +174,17 @@ final class Transfer {
   private var current: Incoming?
   private var batch = [Item]()
   private var file: FileHandle?
+  private var originalModified: timespec?
+  private var retried = false
+  func retryTicket() -> FileRetry? {
+    // Never replay after END. The receiver may have already published the file.
+    guard !retried, link.deltaEnabled, waitID == nil, n > 0, n < total,
+      (1_048_576...maxDeltaSize).contains(total), let file, let originalModified
+    else { return nil }
+    return FileRetry(
+      batch: batch, expires: ProcessInfo.processInfo.systemUptime + 45,
+      source: file, size: total, modified: originalModified)
+  }
   private var memory = Data()
   private var total: Int64 = 0, n: Int64 = 0
   private var hash = SHA256()
@@ -134,6 +193,7 @@ final class Transfer {
   private var manifest = Data()
   private var remaining = Data()
   private var reused: Int64 = 0
+  var receivedReuse: Int64 = 0
   var chunkSize = 65536
   var window = 4
   private var outstanding = 0
@@ -145,10 +205,13 @@ final class Transfer {
       do { try self?.handle(type, b) } catch { self?.link.end("接收失败，已丢弃未完成内容") }
     }
   }
-  func enqueue(_ items: [Item]) {
+  func enqueue(_ items: [Item], retry: Bool = false) {
     let idle = batch.isEmpty
     batch += items
-    if idle { begin() }
+    if idle {
+      retried = retry
+      begin()
+    }
   }
   private func begin() {
     guard let item = batch.first else { return }
@@ -167,6 +230,8 @@ final class Transfer {
         }
         let f = try FileHandle(forReadingFrom: u)
         file = f
+        var meta = stat()
+        originalModified = fstat(f.fileDescriptor, &meta) == 0 ? meta.st_mtimespec : nil
         total = Int64(try f.seekToEnd())
         try f.seek(toOffset: 0)
       case .image(let b):
@@ -259,7 +324,8 @@ final class Transfer {
     switch type {
     case 1, 2, 7:
       guard current == nil, type != 7 || link.deltaEnabled else { throw Fault.protocolError }
-      let incoming = try Incoming(type == 2, data)
+      let incoming = try Incoming(
+        type == 2, data, peer: type == 7 ? link.device.addressString : nil)
       current = incoming
       if type == 7 {
         incoming.preparing = true
@@ -290,6 +356,7 @@ final class Transfer {
     case 4:
       guard let c = current, !c.preparing else { throw Fault.protocolError }
       let item = try c.finish(data)
+      receivedReuse = c.resumed
       current = nil
       received(item)
       link.send(5, Data())
@@ -297,6 +364,7 @@ final class Transfer {
       guard waitID != nil, !batch.isEmpty else { throw Fault.protocolError }
       waitID = nil
       batch.removeFirst()
+      retried = false
       if batch.isEmpty {
         status(
           reused == 0 ? "已发送" : String(format: "已发送 · 复用 %.2f MiB", Double(reused) / 1_048_576))

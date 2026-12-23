@@ -3,223 +3,6 @@ import Carbon.HIToolbox
 import IOBluetooth
 import SwiftUI
 
-final class Model: ObservableObject {
-  @Published var devices = [IOBluetoothDevice]()
-  @Published var name = "选择手机"
-  @Published var mode = ""
-  @Published var state = "请先在系统蓝牙中配对"
-  @Published var latest = ""
-  @Published var draft = ""
-  @Published var autoCopy = UserDefaults.standard.bool(forKey: "autoCopy")
-  var address = UserDefaults.standard.string(forKey: "peer")
-  var link: Transport?
-  var transfer: Transfer?
-  var wantUSB = false
-  var checking = false
-  var epoch = 0, retries = 0
-  var retryAfter = Date.distantPast, forceBT = Date.distantPast
-  var pending = [Item]()
-  var lastUSBCheck = Date.distantPast
-  var feedback: (String) -> Void = { _ in }
-  var open: (() -> Void)?
-  var connected: Bool { !mode.isEmpty }
-  func isPeer(_ dev: IOBluetoothDevice) -> Bool {
-    guard let address, let raw = dev.addressString else { return false }
-    return raw.filter(\.isHexDigit).lowercased() == address.filter(\.isHexDigit).lowercased()
-  }
-  func refresh() {
-    var seen = Set<String>()
-    let paired = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? []
-    devices = paired.filter { d in
-      guard let key = d.addressString else { return false }
-      return seen.insert(key).inserted
-    }
-    if let d = devices.first(where: isPeer) { name = d.name ?? "手机" }
-  }
-  func choose(_ d: IOBluetoothDevice?) {
-    if transfer?.busy == true {
-      state = "传输完成后可切换"
-      return
-    }
-    reset()
-    address = d?.addressString
-    name = d?.name ?? "选择手机"
-    UserDefaults.standard.set(address, forKey: "peer")
-    state = d == nil ? "请先在系统蓝牙中配对" : "正在连接"
-    pending = []
-    latest = ""
-    retries = 0
-    retryAfter = .distantPast
-    forceBT = .distantPast
-    tick()
-  }
-  func reset() {
-    epoch += 1
-    link?.onEnd = nil
-    link?.end("")
-    transfer = nil
-    link = nil
-    mode = ""
-  }
-  func tick() {
-    guard address != nil, !checking, transfer?.busy != true else { return }
-    if link != nil && wantUSB && Date().timeIntervalSince(lastUSBCheck) < 30 && USB.plugged {
-      return
-    }
-    lastUSBCheck = Date()
-    checking = true
-    DispatchQueue.global(qos: .utility).async { [weak self] in
-      let usb = USB.available()
-      DispatchQueue.main.async { [weak self] in
-        guard let self else { return }
-        self.checking = false
-        guard self.address != nil, self.transfer?.busy != true else { return }
-        // After fast-path failure allow one quiet Bluetooth interval, then retry
-        // only while idle. Never interrupt an active item to change paths.
-        let retryFast = self.connected && self.forceBT != .distantPast && Date() >= self.forceBT
-        if usb != self.wantUSB || retryFast {
-          self.wantUSB = usb
-          self.forceBT = .distantPast
-          self.retryAfter = .distantPast
-          self.reset()
-        }
-        if self.link == nil && Date() >= self.retryAfter { self.connect() }
-      }
-    }
-  }
-  func reconnect() {
-    guard transfer?.busy != true else { return }
-    reset()
-    retryAfter = .distantPast
-    forceBT = .distantPast
-    tick()
-  }
-  func connect() {
-    refresh()
-    guard let d = devices.first(where: isPeer) else {
-      state = "请开启蓝牙或重新选择手机"
-      retryAfter = Date().addingTimeInterval(8)
-      return
-    }
-    let t = Transport(d, fast: Date() > forceBT)
-    t.requestDelta = true
-    t.usb = wantUSB && Date() > forceBT
-    let x = Transfer(t)
-    let token = epoch
-    transfer = x
-    link = t
-    t.onState = { [weak self] in self?.state = $0 }
-    t.onReady = { [weak self] mode in
-      guard let self, token == self.epoch else { return }
-      self.mode = mode
-      self.retries = 0
-      self.state = "已连接"
-      let items = self.pending
-      self.pending = []
-      if !items.isEmpty { self.transfer?.enqueue(items) }
-    }
-    t.onEnd = { [weak self] why in
-      guard let self, token == self.epoch else { return }
-      let busy = self.transfer?.busy == true
-      if why == "加速连接中断" { self.forceBT = Date().addingTimeInterval(30) }
-      self.epoch += 1
-      self.transfer = nil
-      self.link = nil
-      self.mode = ""
-      self.state = busy ? "连接中断，请重发" : why
-      if busy { self.feedback("exclamationmark.circle") }
-      self.retries += 1
-      self.retryAfter = Date().addingTimeInterval(min(30, Double(self.retries * 3)))
-    }
-    x.status = { [weak self] s in self?.state = s }
-    x.sent = { [weak self] in self?.feedback("checkmark.circle.fill") }
-    x.received = { [weak self] item in
-      guard let self else { return }
-      switch item {
-      case .file(let u): self.state = "已保存 · " + u.lastPathComponent
-      case .text(let s):
-        self.latest = s
-        if self.autoCopy { self.copy() } else { self.state = "已收到文字，点按复制" }
-      default: break
-      }
-      self.feedback("arrow.down.circle.fill")
-    }
-    t.start()
-  }
-  func copy() {
-    let p = NSPasteboard.general
-    p.clearContents()
-    p.setString(latest, forType: .string)
-    state = "已复制到剪贴板"
-  }
-  func send(_ items: [Item]) {
-    if items.isEmpty { return }
-    if connected {
-      transfer?.enqueue(items)
-      feedback("arrow.up.circle.fill")
-      return
-    }
-    guard address != nil else {
-      state = "请先选择手机"
-      open?()
-      return
-    }
-    pending += items
-    state = "等待连接 · \(pending.count) 项"
-    open?()
-    retryAfter = .distantPast
-    tick()
-    let n = UUID()
-    pendingID = n
-    later(20) { [weak self] in
-      if let self, self.pendingID == n && !self.pending.isEmpty {
-        self.pending = []
-        self.state = "未连接，已取消发送"
-        self.feedback("exclamationmark.circle")
-      }
-    }
-  }
-  var pendingID = UUID()
-  func paste(_ pb: NSPasteboard) {
-    if let files = pb.readObjects(
-      forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !files.isEmpty
-    {
-      send(files.map(Item.file))
-    } else if let b = pb.data(forType: .png) {
-      send([.image(b)])
-    } else if let t = pb.data(forType: .tiff),
-      let b = NSBitmapImageRep(data: t)?.representation(using: .png, properties: [:])
-    {
-      send([.image(b)])
-    } else if let s = pb.string(forType: .string), !s.isEmpty {
-      send([.text(s)])
-    } else {
-      state = "剪贴板里没有可发送的内容"
-      open?()
-    }
-  }
-  var sharing: NSSharingService?
-  func files(_ air: Bool = false) {
-    let p = NSOpenPanel()
-    p.allowsMultipleSelection = true
-    p.prompt = air ? "隔空投送" : "发送"
-    NSApp.activate(ignoringOtherApps: true)
-    p.begin { [weak self] result in
-      guard result == .OK, let self else { return }
-      if air {
-        self.sharing = NSSharingService(named: .sendViaAirDrop)
-        self.sharing?.perform(withItems: p.urls)
-      } else {
-        self.send(p.urls.map(Item.file))
-      }
-    }
-  }
-  func folder() {
-    try? FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
-    NSWorkspace.shared.open(inbox)
-  }
-}
-
 struct Panel: View {
   @ObservedObject var m: Model
   var body: some View {
@@ -249,9 +32,21 @@ struct Panel: View {
         }
         Spacer(minLength: 0)
         Menu {
+          if m.resume != nil {
+            Button("取消续传") {
+              m.resume = nil
+              m.state = "续传已取消"
+            }
+          }
           Button("重新连接") { m.reconnect() }
           Button("打开接收目录") { m.folder() }
-          Button("用系统隔空投送…") { m.files(true) }
+          if !m.fallback.isEmpty {
+            Button("仍用 MyTrans 发送") {
+              let items = m.fallback.map(Item.file)
+              m.fallback = []
+              m.send(items, direct: true)
+            }
+          }
           Divider()
           Toggle("收到文字时自动复制", isOn: $m.autoCopy).onChange(of: m.autoCopy) { _, v in
             UserDefaults.standard.set(v, forKey: "autoCopy")
@@ -289,7 +84,7 @@ struct Panel: View {
       }.controlSize(.large).disabled(m.address == nil)
       if !m.latest.isEmpty {
         Button {
-          m.copy()
+          m.copyLatest()
         } label: {
           HStack {
             Text(m.latest).lineLimit(2).multilineTextAlignment(.leading)
@@ -339,7 +134,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
     b.image = icon
     b.target = self
     b.action = #selector(toggle)
-    b.toolTip = "MyTrans"
+    b.toolTip = "MyTrans · 拖入文件发送"
     let area = DropZone(frame: b.bounds)
     area.autoresizingMask = [.width, .height]
     area.registerForDraggedTypes([.fileURL, .string, .png, .tiff])
@@ -381,6 +176,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
     RegisterEventHotKey(
       UInt32(kVK_ANSI_V), UInt32(controlKey | optionKey),
       EventHotKeyID(signature: 0x4d54_5253, id: 1), GetApplicationEventTarget(), 0, &hotkey)
+    PartialStore.shared.prune()
     m.refresh()
     m.tick()
     Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in self?.m.tick() }

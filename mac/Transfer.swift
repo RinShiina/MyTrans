@@ -15,12 +15,42 @@ enum Item {
 }
 let inbox = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
   "Downloads/MyTrans", isDirectory: true)
+private let maxDeltaSize: Int64 = 1 << 30
+private let receiptAttribute = "local.mytrans.received"
 private let maxText = 512 * 1024
 
 private final class Incoming {
   var tmp: URL?
   var dest: URL?
   var out: FileHandle?
+  var old: FileHandle?
+  var preparing = false
+  func existingManifest() -> Data {
+    guard let dest, size >= 1_048_576 && size <= maxDeltaSize else { return Data() }
+    let fd = open(dest.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    guard fd >= 0 else { return Data() }
+    let f = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    var info = stat()
+    guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+      info.st_size > 0 && info.st_size <= maxDeltaSize,
+      fgetxattr(fd, receiptAttribute, nil, 0, 0, 0) == 1,
+      let list = try? Delta.manifest(f, size: info.st_size)
+    else { return Data() }
+    old = f
+    return list
+  }
+  func reuse(_ b: Data) throws {
+    guard b.count == 4 else { throw Fault.protocolError }
+    let length = b.reduce(0) { $0 * 256 + Int($1) }
+    guard let old, count % Int64(Delta.blockSize) == 0,
+      length > 0, length == min(Delta.blockSize, Int(size - count))
+    else { throw Fault.protocolError }
+    try old.seek(toOffset: UInt64(count))
+    guard let data = try old.read(upToCount: length), data.count == length else {
+      throw Fault.protocolError
+    }
+    try append(data)
+  }
   var text = Data()
   var hash = SHA256()
   let size: Int64
@@ -74,6 +104,7 @@ private final class Incoming {
       }
       let q = "0081;\(String(Int(Date().timeIntervalSince1970),radix:16));MyTrans;"
       _ = q.withCString { setxattr(tmp.path, "com.apple.quarantine", $0, strlen($0), 0, 0) }
+      _ = setxattr(tmp.path, receiptAttribute, "1", 1, 0, 0)
       try fm.moveItem(at: tmp, to: u)
       self.tmp = nil
       return .file(u)
@@ -99,6 +130,10 @@ final class Transfer {
   private var total: Int64 = 0, n: Int64 = 0
   private var hash = SHA256()
   private var waitID: UUID?
+  private var manifestID: UUID?
+  private var manifest = Data()
+  private var remaining = Data()
+  private var reused: Int64 = 0
   var chunkSize = 65536
   var window = 4
   private var outstanding = 0
@@ -119,6 +154,9 @@ final class Transfer {
     guard let item = batch.first else { return }
     hash = SHA256()
     memory = Data()
+    manifest = Data()
+    remaining = Data()
+    reused = 0
     n = 0
     file = nil
     do {
@@ -140,8 +178,16 @@ final class Transfer {
         guard total <= maxText else { throw Fault.protocolError }
       }
       status("正在发送" + (batch.count > 1 ? " · 剩余 \(batch.count) 项" : ""))
-      link.send(item.name.isEmpty ? 2 : 1, total.bytes + Data(item.name.utf8)) { [weak self] in
-        self?.chunk()
+      let header = total.bytes + Data(item.name.utf8)
+      if file != nil && link.deltaEnabled && (1_048_576...maxDeltaSize).contains(total) {
+        let id = UUID()
+        manifestID = id
+        link.send(7, header)
+        later(45) { [weak self] in
+          if self?.manifestID == id { self?.link.end("未收到分块清单") }
+        }
+      } else {
+        link.send(item.name.isEmpty ? 2 : 1, header) { [weak self] in self?.chunk() }
       }
     } catch {
       batch.removeAll()
@@ -165,8 +211,23 @@ final class Transfer {
       while n < total && outstanding < depth {
         let len = min(Int(total - n), link.fast == nil ? 32768 : chunkSize)
         let data: Data
+        var reference = false
         if let file {
-          data = try file.read(upToCount: len) ?? Data()
+          if !manifest.isEmpty {
+            if remaining.isEmpty {
+              let size = min(Int(total - n), Delta.blockSize)
+              guard let raw = try file.read(upToCount: size), raw.count == size else {
+                throw Fault.protocolError
+              }
+              remaining = raw
+              reference = Delta.matches(manifest, offset: n, data: raw)
+            }
+            let take = reference ? remaining.count : min(remaining.count, len)
+            data = Data(remaining.prefix(take))
+            remaining.removeFirst(take)
+          } else {
+            data = try file.read(upToCount: len) ?? Data()
+          }
         } else {
           data = memory.subdata(in: Int(n)..<(Int(n) + len))
         }
@@ -175,8 +236,12 @@ final class Transfer {
         hash.update(data: data)
         progress("发送", n, total)
         outstanding += 1
-        let packed = link.fast == nil ? BlockCodec.encode(data) : nil
-        link.send(packed == nil ? 3 : 6, packed ?? data) { [weak self] in
+        let packed = !reference && link.fast == nil ? BlockCodec.encode(data) : nil
+        if reference { reused += Int64(data.count) }
+        link.send(
+          reference ? 9 : (packed == nil ? 3 : 6),
+          reference ? UInt32(data.count).bytes : (packed ?? data)
+        ) { [weak self] in
           guard let self else { return }
           self.outstanding -= 1
           self.chunk()
@@ -192,15 +257,38 @@ final class Transfer {
   }
   private func handle(_ type: UInt8, _ data: Data) throws {
     switch type {
-    case 1, 2:
-      guard current == nil else { throw Fault.protocolError }
-      current = try Incoming(type == 2, data)
+    case 1, 2, 7:
+      guard current == nil, type != 7 || link.deltaEnabled else { throw Fault.protocolError }
+      let incoming = try Incoming(type == 2, data)
+      current = incoming
+      if type == 7 {
+        incoming.preparing = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+          let list = incoming.existingManifest()
+          DispatchQueue.main.async { [weak self] in
+            guard let self, self.current === incoming else { return }
+            incoming.preparing = false
+            self.link.send(8, list)
+          }
+        }
+      }
+    case 8:
+      guard manifestID != nil, data.count <= 131072, data.count % 32 == 0 else {
+        throw Fault.protocolError
+      }
+      manifestID = nil
+      manifest = data
+      chunk()
+    case 9:
+      guard let c = current, !c.preparing else { throw Fault.protocolError }
+      try c.reuse(data)
+      progress("接收", c.count, c.size)
     case 3, 6:
-      guard let c = current else { throw Fault.protocolError }
+      guard let c = current, !c.preparing else { throw Fault.protocolError }
       try c.append(type == 6 ? BlockCodec.decode(data) : data)
       progress("接收", c.count, c.size)
     case 4:
-      guard let c = current else { throw Fault.protocolError }
+      guard let c = current, !c.preparing else { throw Fault.protocolError }
       let item = try c.finish(data)
       current = nil
       received(item)
@@ -210,7 +298,8 @@ final class Transfer {
       waitID = nil
       batch.removeFirst()
       if batch.isEmpty {
-        status("已发送")
+        status(
+          reused == 0 ? "已发送" : String(format: "已发送 · 复用 %.2f MiB", Double(reused) / 1_048_576))
         sent?()
       } else {
         begin()

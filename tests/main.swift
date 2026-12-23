@@ -17,10 +17,12 @@ later(0.2) {
     let address = target.filter(\.isHexDigit).lowercased()
     return address.count == 12 && dev.addressString?.filter(\.isHexDigit).lowercased() == address
   }
-  report("matches \(matches.count); unique addresses \(Set(matches.compactMap{$0.addressString}).count)")
+  report(
+    "matches \(matches.count); unique addresses \(Set(matches.compactMap{$0.addressString}).count)")
   if Set(matches.compactMap({ $0.addressString })).count == 1, let d = matches.first {
     report("found")
     t = Transport(d, fast: !CommandLine.arguments.contains("--slow"))
+    t?.requestDelta = !CommandLine.arguments.contains("--no-delta")
     t?.usb = USB.available() && !CommandLine.arguments.contains("--slow")
     report("usb: \(t!.usb)")
     t?.onState = report
@@ -29,6 +31,7 @@ later(0.2) {
     transfer?.received = { item in report("received " + item.name) }
     t?.onReady = { mode in
       report(mode)
+      report("delta enabled: \(t!.deltaEnabled)")
       if let folder = ProcessInfo.processInfo.environment["BENCH"], let transfer {
         guard mode == "USB 直连" else { exit(2) }
         var i = 0
@@ -54,6 +57,50 @@ later(0.2) {
             later(0.25, run)
           }
           transfer.enqueue([.file(path)])
+        }
+        run()
+        return
+      }
+      if let path = ProcessInfo.processInfo.environment["REVISIONS"], let transfer {
+        let base = URL(fileURLWithPath: path)
+        let files = ["old", "new", "new"]
+        var index = 0
+        func run() {
+          if index == files.count {
+            t?.clearPort()
+            later(0.6) { exit(0) }
+            return
+          }
+          let started = ProcessInfo.processInfo.systemUptime
+          transfer.sent = {
+            report("DELTA \(index) \(ProcessInfo.processInfo.systemUptime-started)")
+            index += 1
+            later(0.3, run)
+          }
+          let dir = base.appendingPathComponent(files[index])
+          let urls = try! FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
+          precondition(urls.count == 1)
+          transfer.enqueue([.file(urls[0])])
+        }
+        run()
+        return
+      }
+      if let path = ProcessInfo.processInfo.environment["BT_SAMPLE"], let transfer {
+        guard mode == "蓝牙直连" else { exit(2) }
+        var index = 0
+        let windows = [1, 4, 4, 1, 1, 4]
+        func run() {
+          if index == windows.count { exit(0) }
+          let started = ProcessInfo.processInfo.systemUptime
+          let window = windows[index]
+          t?.bluetoothWindow = window
+          transfer.sent = {
+            report("RFCOMM \(index) \(window) \(ProcessInfo.processInfo.systemUptime-started)")
+            index += 1
+            later(0.35, run)
+          }
+          transfer.enqueue([.file(URL(fileURLWithPath: path))])
         }
         run()
         return

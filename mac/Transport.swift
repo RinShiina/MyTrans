@@ -107,6 +107,8 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
   var input = Data()
   var queue = [(NSData, () -> Void)]()
   var offset = 0
+  var bluetoothWindow = 1
+  private var inFlight = 0
   enum Stage { case opening, query, dial, negotiate, online, closed }
   var stage = Stage.opening
   var onState: ((String) -> Void)?
@@ -114,6 +116,8 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
   var onFrame: ((UInt8, Data) -> Void)?
   var onEnd: ((String) -> Void)?
   var usb = false
+  var requestDelta = false
+  private(set) var deltaEnabled = false
   var localPort: UInt16?
   let allowFast: Bool
   init(_ dev: IOBluetoothDevice, fast: Bool) {
@@ -166,7 +170,8 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
     guard stage == .dial else { return }
     if error != 0 { return end("蓝牙连接失败") }
     stage = .negotiate
-    bluetooth(0, Data([1, usb ? 2 : (allowFast ? 1 : 0)]), {})
+    let mode: UInt8 = usb ? 2 : (allowFast ? 1 : 0)
+    bluetooth(0, Data([1, mode | (requestDelta ? 0x40 : 0)]), {})
   }
   func rfcommChannelClosed(_ ch: IOBluetoothRFCOMMChannel!) { end("蓝牙已断开") }
   func rfcommChannelData(
@@ -189,7 +194,12 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
       }
     }
   }
-  func negotiate(_ offer: Data) {
+  func negotiate(_ message: Data) {
+    var offer = message
+    if requestDelta && (offer.count == 2 || offer.count == 40) && offer.last == 1 {
+      deltaEnabled = true
+      offer.removeLast()
+    }
     guard offer.first == 1 else { return end("请更新两端版本") }
     if usb && offer.count == 39 && Array(offer[1...4]) == [127, 0, 0, 1] {
       let port = Int(offer[5]) * 256 + Int(offer[6])
@@ -243,17 +253,25 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
   }
   func pump() {
     guard let ch = channel, let (data, _) = queue.first, stage != .closed else { return }
-    let n = min(Int(ch.getMTU()), data.length - offset)
-    let p = UnsafeMutableRawPointer(mutating: data.bytes.advanced(by: offset))
-    offset += n
-    if n == 0 || ch.writeAsync(p, length: UInt16(n), refcon: nil) != 0 { end("蓝牙写入失败") }
+    while inFlight < bluetoothWindow && offset < data.length {
+      let n = min(Int(ch.getMTU()), data.length - offset)
+      let p = UnsafeMutableRawPointer(mutating: data.bytes.advanced(by: offset))
+      if n == 0 || ch.writeAsync(p, length: UInt16(n), refcon: nil) != 0 {
+        if inFlight == 0 { end("蓝牙写入失败") }
+        return
+      }
+      offset += n
+      inFlight += 1
+    }
   }
   func rfcommChannelWriteComplete(
     _ ch: IOBluetoothRFCOMMChannel!, refcon: UnsafeMutableRawPointer!, status error: IOReturn
   ) {
     guard stage != .closed, let (d, cb) = queue.first else { return }
     if error != 0 { return end("蓝牙写入失败") }
-    if offset == d.length {
+    guard inFlight > 0 else { return }
+    inFlight -= 1
+    if offset == d.length && inFlight == 0 {
       queue.removeFirst()
       offset = 0
       if !queue.isEmpty { pump() }

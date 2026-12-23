@@ -9,6 +9,7 @@ import android.os.*;
 import android.provider.*;
 import android.webkit.MimeTypeMap;
 import java.io.*;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.*;
@@ -111,12 +112,13 @@ public class Link extends Service {
           () -> {
             try {
               if (w == null || wire != w) throw new IOException("尚未连接");
+              long reused = 0;
               ClipData files = i.getClipData();
               if (files != null) {
                 for (int j = 0; j < files.getItemCount(); j++)
-                  send(w, files.getItemAt(j).getUri(), null);
+                  reused += send(w, files.getItemAt(j).getUri(), null);
               } else send(w, null, i.getByteArrayExtra("text"));
-              show("已发送");
+              show("已发送" + reuseStatus(reused));
             } catch (Exception ex) {
               if (w != null && w == wire) disconnect();
               show("发送失败，请重新发送");
@@ -148,12 +150,18 @@ public class Link extends Service {
               byte[] request = bt.read();
               if (bt.type != Wire.HELLO || request.length != 2 || request[0] != 1)
                 throw new IOException();
-              boolean usb = request[1] == 2;
-              bt.frame(
-                  Wire.HELLO,
-                  (usb || (request[1] == 1 && prefs(this).getBoolean("fast", true)))
+              boolean delta = (request[1] & Wire.CAP_DELTA) != 0;
+              int channel = request[1] & ~Wire.CAP_DELTA;
+              boolean usb = channel == 2;
+              byte[] offer =
+                  (usb || (channel == 1 && prefs(this).getBoolean("fast", true)))
                       ? f.offer(this, usb)
-                      : new byte[] {1});
+                      : new byte[] {1};
+              if (delta) {
+                offer = Arrays.copyOf(offer, offer.length + 1);
+                offer[offer.length - 1] = 1;
+              }
+              bt.frame(Wire.HELLO, offer);
               byte[] reply = bt.read();
               if (bt.type != Wire.HELLO || reply.length != 2 || reply[0] != 1)
                 throw new IOException("版本不兼容");
@@ -172,11 +180,15 @@ public class Link extends Service {
                     .start();
               } else f.close();
               mode = accelerated ? (usb ? "USB 直连" : "Wi-Fi 加速") : "蓝牙直连";
-              wire = accelerated ? f.stream : bt;
+              Wire connected = accelerated ? f.stream : bt;
+              connected.deltaEnabled = delta;
+              wire = connected;
               show("已连接");
               receive(wire);
             } finally {
+              Wire old = wire;
               wire = null;
+              if (old != null) old.disconnected();
               mode = "";
               peer = null;
               CountDownLatch a = ack;
@@ -195,7 +207,12 @@ public class Link extends Service {
     }
   }
 
-  void send(Wire w, Uri u, byte[] text) throws Exception {
+  String reuseStatus(long n) {
+    if (n == 0) return "";
+    return " · 已复用 " + android.text.format.Formatter.formatShortFileSize(this, n);
+  }
+
+  long send(Wire w, Uri u, byte[] text) throws Exception {
     if (w != wire) throw new IOException();
     String name = null;
     long len = -1;
@@ -227,11 +244,13 @@ public class Link extends Service {
     CountDownLatch done = new CountDownLatch(1);
     ack = done;
     show("正在发送");
+    long reused;
     try (InputStream in = stream) {
-      w.send(name, len, in, n -> progress("发送", n, size));
+      reused = w.send(name, len, in, n -> progress("发送", n, size));
     }
     if (!done.await(45, TimeUnit.SECONDS) || wire != w) throw new IOException();
     ack = null;
+    return reused;
   }
 
   long lastProgress;
@@ -249,25 +268,38 @@ public class Link extends Service {
     Uri pending = null;
     OutputStream dst = null;
     MessageDigest hash = MessageDigest.getInstance("SHA-256");
-    long count = 0, size = 0;
+    long count = 0, size = 0, reused = 0;
     boolean text = false;
     String name = "";
-    try {
+    try (PreviousFile previous = new PreviousFile()) {
       while (!stopped) {
         byte[] b = w.read();
-        if (w.type == 6) {
+        if (w.type == Wire.PACKED) {
           b = BlockCodec.decode(b);
+          w.type = Wire.CHUNK;
+        } else if (w.type == Wire.REFERENCE) {
+          if (dst == null || text || b.length != 4) throw new IOException("无效的文件引用");
+          int length = ByteBuffer.wrap(b).getInt();
+          if (length != Math.min(Delta.BLOCK_SIZE, size - count)) throw new IOException("无效的块长度");
+          b = previous.read(count, length);
+          reused += length;
           w.type = Wire.CHUNK;
         }
         switch (w.type) {
+          case Wire.MANIFEST:
+            w.acceptManifest(b);
+            break;
           case Wire.ACK:
             CountDownLatch a = ack;
             if (a != null) a.countDown();
             break;
+          case Wire.DELTA:
           case Wire.FILE:
           case Wire.TEXT:
             if (dst != null || b.length < 8 || b.length > 1024) throw new IOException();
-            size = java.nio.ByteBuffer.wrap(b).getLong();
+            size = ByteBuffer.wrap(b).getLong();
+            if (w.type == Wire.DELTA && !w.canDelta(size)) throw new IOException("不支持增量传输");
+            reused = 0;
             count = 0;
             hash.reset();
             text = w.type == Wire.TEXT;
@@ -281,21 +313,23 @@ public class Link extends Service {
               String ext = name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
               String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
               boolean image = mime != null && mime.startsWith("image/");
+              String folder = (image ? "Pictures" : "Download") + "/MyTrans/";
+              Uri collection =
+                  image
+                      ? MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                      : MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+              if (w.type == Wire.DELTA) {
+                byte[] manifest = previous.find(this, collection, folder, name);
+                w.frame(Wire.MANIFEST, manifest);
+              }
               ContentValues v = new ContentValues();
               v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
               v.put(
                   MediaStore.MediaColumns.MIME_TYPE,
                   mime == null ? "application/octet-stream" : mime);
-              v.put(
-                  MediaStore.MediaColumns.RELATIVE_PATH,
-                  (image ? "Pictures" : "Download") + "/MyTrans");
+              v.put(MediaStore.MediaColumns.RELATIVE_PATH, folder);
               v.put(MediaStore.MediaColumns.IS_PENDING, 1);
-              pending =
-                  cr.insert(
-                      image
-                          ? MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-                          : MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                      v);
+              pending = cr.insert(collection, v);
               if (pending == null) throw new IOException();
               dst = cr.openOutputStream(pending);
               if (dst == null) throw new IOException();
@@ -313,6 +347,7 @@ public class Link extends Service {
             if (dst == null
                 || (size >= 0 && count != size)
                 || !MessageDigest.isEqual(hash.digest(), b)) throw new IOException();
+            previous.close();
             dst.close();
             if (text) {
               last = ((ByteArrayOutputStream) dst).toString("UTF-8");
@@ -323,7 +358,7 @@ public class Link extends Service {
               v.put(MediaStore.MediaColumns.IS_PENDING, 0);
               if (cr.update(pending, v, null, null) != 1) throw new IOException();
               pending = null;
-              show("已保存 · " + name);
+              show("已保存 · " + name + reuseStatus(reused));
             }
             dst = null;
             w.frame(Wire.ACK, new byte[0]);

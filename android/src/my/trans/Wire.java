@@ -5,12 +5,18 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import javax.crypto.*;
 import javax.crypto.spec.*;
 
 final class Wire {
   static final UUID ID = UUID.fromString("2bd1d644-f348-4c66-b002-4ece51c32b4d");
   static final int HELLO = 0, FILE = 1, TEXT = 2, CHUNK = 3, END = 4, ACK = 5;
+  static final int PACKED = 6, DELTA = 7, MANIFEST = 8, REFERENCE = 9;
+  static final int CAP_DELTA = 0x40, DELTA_MAX = 1 << 30;
+  boolean deltaEnabled;
+  private volatile CompletableFuture<byte[]> expectedManifest;
   static final int LIMIT = 262144, TEXT_LIMIT = 512 * 1024;
   final DataInputStream in;
   final DataOutputStream out;
@@ -92,24 +98,77 @@ final class Wire {
     void update(long n);
   }
 
-  void send(String name, long size, InputStream src, Progress progress) throws Exception {
+  boolean canDelta(long size) {
+    return deltaEnabled && size >= (1 << 20) && size <= DELTA_MAX;
+  }
+
+  // Only the sender waits here. The receive loop remains free to dispatch inbound frames.
+  private byte[] requestManifest(byte[] header) throws Exception {
+    CompletableFuture<byte[]> pending = new CompletableFuture<>();
+    expectedManifest = pending;
+    try {
+      frame(DELTA, header);
+      return pending.get(45, TimeUnit.SECONDS);
+    } finally {
+      expectedManifest = null;
+    }
+  }
+
+  void acceptManifest(byte[] data) throws IOException {
+    CompletableFuture<byte[]> pending = expectedManifest;
+    if (data.length > 128 * 1024
+        || data.length % 32 != 0
+        || pending == null
+        || !pending.complete(data)) throw new IOException("无效的文件摘要");
+  }
+
+  void disconnected() {
+    CompletableFuture<byte[]> pending = expectedManifest;
+    if (pending != null) pending.completeExceptionally(new IOException("连接已断开"));
+  }
+
+  long send(String name, long size, InputStream src, Progress progress) throws Exception {
     ByteArrayOutputStream header = new ByteArrayOutputStream();
     new DataOutputStream(header).writeLong(size);
     if (name != null) header.write(name.getBytes(StandardCharsets.UTF_8));
     if (header.size() > 1024) throw new IOException("文件名太长");
-    frame(name == null ? TEXT : FILE, header.toByteArray());
+    byte[] manifest = null;
+    if (name != null && canDelta(size)) manifest = requestManifest(header.toByteArray());
+    else frame(name == null ? TEXT : FILE, header.toByteArray());
+
+    boolean compare = manifest != null && manifest.length > 0;
     MessageDigest hash = MessageDigest.getInstance("SHA-256");
-    byte[] buf = new byte[key == null ? 32768 : LIMIT];
-    long n = 0;
+    byte[] buf = new byte[compare ? Delta.BLOCK_SIZE : key == null ? 32768 : LIMIT];
+    byte[] part = compare && key == null ? new byte[32768] : buf;
+    long n = 0, reused = 0;
     for (int count; (count = src.read(buf)) != -1; ) {
       if (count == 0) continue;
+      // Providers may split one logical block into several short reads.
+      while (compare && count < buf.length) {
+        int more = src.read(buf, count, buf.length - count);
+        if (more == -1) break;
+        if (more == 0) throw new IOException("读取文件失败");
+        count += more;
+      }
+      if (size >= 0 && n + count > size) throw new IOException("文件大小发生变化");
       hash.update(buf, 0, count);
-      byte[] packed = key == null ? BlockCodec.encode(buf, count) : null;
-      if (packed == null) write(CHUNK, buf, count);
-      else frame(6, packed);
-      progress.update(n += count);
+      if (compare && Delta.matches(manifest, n, buf, count)) {
+        frame(REFERENCE, ByteBuffer.allocate(4).putInt(count).array());
+        reused += count;
+        progress.update(n += count);
+      } else {
+        for (int off = 0; off < count; off += part.length) {
+          int len = Math.min(part.length, count - off);
+          if (part != buf) System.arraycopy(buf, off, part, 0, len);
+          byte[] packed = key == null ? BlockCodec.encode(part, len) : null;
+          if (packed == null) write(CHUNK, part, len);
+          else frame(PACKED, packed);
+          progress.update(n += len);
+        }
+      }
     }
     if (size >= 0 && size != n) throw new IOException("文件大小发生变化");
     frame(END, hash.digest());
+    return reused;
   }
 }

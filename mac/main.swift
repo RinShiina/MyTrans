@@ -74,7 +74,10 @@ final class Model: ObservableObject {
         guard let self else { return }
         self.checking = false
         guard self.address != nil, self.transfer?.busy != true else { return }
-        if usb != self.wantUSB {
+        // After fast-path failure allow one quiet Bluetooth interval, then retry
+        // only while idle. Never interrupt an active item to change paths.
+        let retryFast = self.connected && self.forceBT != .distantPast && Date() >= self.forceBT
+        if usb != self.wantUSB || retryFast {
           self.wantUSB = usb
           self.forceBT = .distantPast
           self.retryAfter = .distantPast
@@ -99,6 +102,7 @@ final class Model: ObservableObject {
       return
     }
     let t = Transport(d, fast: Date() > forceBT)
+    t.requestDelta = true
     t.usb = wantUSB && Date() > forceBT
     let x = Transfer(t)
     let token = epoch

@@ -15,9 +15,19 @@ if args.contains("--identity") {
 let app = NSApplication.shared
 app.setActivationPolicy(.prohibited)
 let join = args.contains("--join")
-func now() -> Double { ProcessInfo.processInfo.systemUptime }
+let lan6 = args.contains("--lan6")
+let safe = args.contains("--safe")
+let existing = args.contains("--lan") || lan6 || safe
+let window = Int(ProcessInfo.processInfo.environment["WINDOW"] ?? "4") ?? 4
+guard (1...16).contains(window) else { exit(2) }
+@Sendable func radio(_ ch: CWChannel?) -> String {
+  guard let ch else { return "unknown channel" }
+  let width = [1:20, 2:40, 3:80, 4:160][ch.channelWidth.rawValue] ?? 0
+  return "channel=\(ch.channelNumber) width=\(width)MHz"
+}
+@Sendable func now() -> Double { ProcessInfo.processInfo.systemUptime }
 let started = now()
-func log(_ message: String) {
+@Sendable func log(_ message: String) {
   print(String(format: "%.2fs ", now() - started) + message)
   fflush(stdout)
 }
@@ -35,6 +45,10 @@ struct Credentials: Decodable {
 }
 let bt = Transport(phone, fast: false)
 var fast: Fast?
+var linkLocal: Fast?
+var selected = false
+var fallback = false
+var fallbackSample = Data()
 var done = false
 var temporaryNetwork: String?
 
@@ -69,6 +83,7 @@ func stop(_ message: String, ok: Bool = false) {
   done = true
   log(message)
   fast?.close()
+  linkLocal?.close()
   let quit = { () -> Void in
     bt.onEnd = nil
     bt.end("")
@@ -104,44 +119,101 @@ func stop(_ message: String, ok: Bool = false) {
   return false
 }
 
-let count = 128, blockSize = 1 << 18
-var block = Data(count: blockSize)
-guard block.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault, blockSize, $0.baseAddress!) }) == 0
+// One association, paired forward/reverse orders. Only the window used by
+// the Mac sender changes. Both directions use the specified frame length.
+let tune = ProcessInfo.processInfo.environment["TUNE"] == "1"
+let tests = tune
+  ? [(256, 4), (64, 8), (256, 8), (64, 4), (64, 4), (256, 8), (64, 8), (256, 4)]
+  : [(256, window)]
+let mib = tune ? 8 : 32
+let large = 1 << 18
+var block = Data(count: large)
+guard block.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault, large, $0.baseAddress!) }) == 0
 else { exit(2) }
-var expected = SHA256()
-for _ in 0..<count { expected.update(data: block) }
-let digest = Data(expected.finalize())
-func transfer(_ link: Fast) {
+let small = Data(block.prefix(65536))
+func checksum(_ payload: Data) -> Data {
+  var expected = SHA256()
+  for _ in 0..<((mib << 20) / payload.count) { expected.update(data: payload) }
+  return Data(expected.finalize())
+}
+let largeDigest = checksum(block)
+let smallDigest = tune ? checksum(small) : Data()
+func keepNetwork() {
+  guard !done && !selected && !fallback else { return }
+  fallback = true
+  fast?.close()
+  linkLocal?.close()
+  log("Existing network unreachable, keeping Wi-Fi and using Bluetooth")
+  fallbackSample = block.prefix(32768)
+  bt.send(17, fallbackSample)
+  later(4) { if !done { stop("No Bluetooth receipt") } }
+}
+
+func transfer(_ link: Fast, secondary: Bool = false) {
   var since = now(), received = 0, sent = 0, hash = SHA256()
   enum Phase { case hello, upload, download, finishing }
   var phase = Phase.hello
+  var test = 0
+  var payload: Data { tests[test].0 == 256 ? block : small }
+  var count: Int { (mib << 20) / payload.count }
+  var digest: Data { tests[test].0 == 256 ? largeDigest : smallDigest }
   func sendNext() {
-    guard sent < count && !done else { return }
+    guard !done && phase == .upload && sent < count else { return }
     sent += 1
-    link.send(3, block, sendNext)
+    link.send(3, payload, sendNext)
+  }
+  func startRound() {
+    let round = test, (kib, depth) = tests[test]
+    log("Round \(round + 1): \(mib) MiB, \(kib) KiB, window \(depth)")
+    phase = .upload
+    later(5) { if test == round && phase == .upload { stop("Upload timed out") } }
+    sent = 0
+    received = 0
+    hash = SHA256()
+    since = now()
+    for _ in 0..<depth { sendNext() }
   }
   func speed(_ name: String) {
-    log(String(format: "%@ SHA256 OK %.2f MiB/s", name, 32 / (now() - since)))
+    log(String(format: "%@ SHA256 OK %.2f MiB/s", name, Double(mib) / (now() - since)))
   }
-  link.failed = { stop("Wi-Fi channel closed") }
+  // Limit slow associations and stalled data phases independently.
+  if !secondary && !safe {
+    later(2.5) { if !selected { stop("Handshake timed out") } }
+  }
+  link.failed = {
+    log("Channel failed before selection: \(!selected), scoped: \(secondary)")
+    if phase != .hello || (!safe && !secondary && linkLocal == nil) { stop("Wi-Fi channel closed") }
+  }
   link.onFrame = { type, bytes in
     switch (phase, type) {
     case (.hello, 0) where bytes == Data([1]):
-      log("Encrypted TCP ready")
-      phase = .upload
-      since = now()
-      for _ in 0..<4 { sendNext() }
+      guard !selected && !fallback && !done else { link.close(); return }
+      selected = true
+      if secondary { fast?.close() } else { linkLocal?.close() }
+      bt.send(15, Data([secondary ? 1 : 0, tune ? 1 : 0]))
+      let ip = secondary || lan6 ? "IPv6" : "IPv4"
+      log("Encrypted TCP ready via " + ip + ", " + radio(wifi.wlanChannel()))
+      startRound()
     case (.upload, 5) where sent == count && bytes == digest:
       speed("Mac -> phone")
       since = now()
       phase = .download
-    case (.download, 3) where received < count && bytes.count == blockSize:
+      let round = test
+      later(5) { if test == round && phase == .download { stop("Download timed out") } }
+    case (.download, 3) where received < count && bytes.count == payload.count:
       hash.update(data: bytes)
       received += 1
     case (.download, 4) where received == count && bytes == Data(hash.finalize()):
       speed("phone -> Mac")
       phase = .finishing
-      link.send(5, Data()) { later(0.3) { stop("Both directions verified", ok: true) } }
+      link.send(5, Data()) {
+        if test + 1 < tests.count {
+          test += 1
+          startRound()
+        } else {
+          later(0.15) { stop("Both directions verified", ok: true) }
+        }
+      }
     default: stop("Unexpected frame or digest mismatch")
     }
   }
@@ -150,27 +222,35 @@ func transfer(_ link: Fast) {
 
 // Use the exact generated name if CoreWLAN masks the scan result for this client.
 // networksetup supports "-" for reading a password from stdin. Never log its output.
-@Sendable func associateByName(_ group: Credentials) throws {
+@Sendable func associateByName(_ group: Credentials) throws -> Bool {
   guard let device = wifi.interfaceName else { throw Fault.protocolError }
   let tool = Process()
   let input = Pipe()
   tool.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
   tool.arguments = ["-setairportnetwork", device, group.ssid, "-"]
   tool.standardInput = input
-  tool.standardOutput = FileHandle.nullDevice
-  tool.standardError = FileHandle.nullDevice
+  let result = Pipe()
+  tool.standardOutput = result
+  tool.standardError = result
   try tool.run()
   try input.fileHandleForWriting.write(contentsOf: Data((group.pass + "\n").utf8))
   try input.fileHandleForWriting.close()
+  // Some releases return zero even when the freshly created SSID is not
+  // visible yet. Suppress diagnostics because they can contain network names.
+  let response = result.fileHandleForReading.readDataToEndOfFile()
   tool.waitUntilExit()
-  log("Join tool status \(tool.terminationStatus)")
+  let output = String(decoding: response, as: UTF8.self)
+  return tool.terminationStatus == 0 && !["could not", "not found", "failed", "error"].contains {
+    output.localizedCaseInsensitiveContains($0)
+  }
 }
 
 func scan(_ group: Credentials) {
   do {
     let t = now()
     var match: CWNetwork?
-    for _ in 0..<3 {
+    let preflight = !join || ProcessInfo.processInfo.environment["PREFLIGHT"] != "0"
+    for _ in 0..<(preflight ? (join ? 1 : 3) : 0) {
       let networks = try wifi.scanForNetworks(withSSID: Data(group.ssid.utf8))
       let exact = networks.filter { $0.ssidData == Data(group.ssid.utf8) }
       if exact.count == 1 { match = exact.first; break }
@@ -190,16 +270,16 @@ func scan(_ group: Credentials) {
       log("Scan returned \(networks.count), exact matches \(exact.count)")
       Thread.sleep(forTimeInterval: 0.35)
     }
-    guard let network = match else {
-      DispatchQueue.main.async { stop("Group not found") }
+    if let network = match {
+      log(String(format: "Found group in %.2fs, RSSI %d dBm ", now() - t, network.rssiValue)
+        + radio(network.wlanChannel))
+    }
+    if !join {
+      let found = match != nil
+      DispatchQueue.main.async { stop(found ? "Scan only, no association" : "Group not found", ok: found) }
       return
     }
-    log(String(format: "Found group in %.2fs, RSSI %d dBm", now() - t, network.rssiValue))
-    guard join else {
-      DispatchQueue.main.async { stop("Scan only, no association", ok: true) }
-      return
-    }
-    guard now() - started < 28 else {
+    guard now() - started < 10 else {
       DispatchQueue.main.async { stop("Insufficient time to associate") }
       return
     }
@@ -214,17 +294,33 @@ func scan(_ group: Credentials) {
     }
     guard allowed else { return }
     let joined = now()
-    if network.ssidData == nil {
-      try associateByName(group)
-    } else {
-      try wifi.associate(to: network, password: group.pass)
+    // Use only the fresh group name and secret received over paired Bluetooth.
+    // The scan warms the cache. Never join the first anonymous scan result.
+    if try !associateByName(group) {
+      log("First join failed, retrying the same ephemeral group once")
+      Thread.sleep(forTimeInterval: 0.25)
+      guard DispatchQueue.main.sync(execute: { !done }), now() - joined < 5,
+        try associateByName(group) else {
+        DispatchQueue.main.async { stop("Could not associate with temporary group") }
+        return
+      }
     }
     log(String(format: "Join request returned in %.2fs", now() - joined))
-    let deadline = now() + 9
+    log("Wi-Fi after join: " + radio(wifi.wlanChannel()))
+    DispatchQueue.main.async {
+      later(0.18) {
+        if let peer = linkLocal, !done && !selected {
+          log("Trying scoped IPv6 before DHCP")
+          transfer(peer, secondary: true)
+        }
+      }
+    }
+    let deadline = now() + 5
     while now() < deadline && !hasLease(group.offer) { Thread.sleep(forTimeInterval: 0.1) }
     let ready = hasLease(group.offer)
     DispatchQueue.main.async {
-      guard ready, let link = fast, !done else { stop("No IPv4 lease"); return }
+      guard !selected && !done else { return }
+      guard ready, let link = fast else { stop("No IPv4 lease"); return }
       log("Group IPv4 ready")
       transfer(link)
     }
@@ -236,11 +332,50 @@ func scan(_ group: Credentials) {
 bt.onState = log
 bt.onReady = { _ in
   log("Paired RFCOMM ready")
-  bt.send(12, Data())
+  if existing {
+    bt.send(safe ? 16 : (lan6 ? 14 : 13), Data())
+  } else {
+    // Non-DFS 5 GHz primary channels where this Mac supports 80 MHz.
+    let wide = (wifi.supportedWLANChannels() ?? []).filter {
+      $0.channelBand.rawValue == 2 && $0.channelWidth.rawValue >= 3
+    }.map { $0.channelNumber }
+    let preferred = [149, 36, 153, 40, 157, 44, 161, 48].filter { wide.contains($0) }
+    bt.send(12, Data(preferred.map { UInt8($0) }))
+  }
 }
 bt.onEnd = { why in stop("Bluetooth closed: " + why) }
 bt.onFrame = { type, data in
-  guard type == 10, fast == nil, let g = try? JSONDecoder().decode(Credentials.self, from: data),
+  if safe {
+    if type == 17 && fallback && data == Data(SHA256.hash(data: fallbackSample)) {
+      stop("32 KiB Bluetooth SHA256 OK with no Wi-Fi change", ok: true)
+    } else if type == 16 && fast == nil && linkLocal == nil && data.count >= 2 {
+      let split = 1 + Int(data[0])
+      guard split < data.count else { stop("Invalid candidate size"); return }
+      fast = Fast(Data(data[1..<split]))
+      linkLocal = Fast(Data(data.dropFirst(split)), linkLocalInterface: wifi.interfaceName)
+      if let fast { transfer(fast) }
+      if let linkLocal { transfer(linkLocal, secondary: true) }
+      later(1.2, keepNetwork)
+    } else { stop("Unexpected control frame") }
+    return
+  }
+  if !existing && type == 14 && fast != nil {
+    if !selected && ProcessInfo.processInfo.environment["IPV4_ONLY"] != "1" {
+      linkLocal = Fast(data, linkLocalInterface: wifi.interfaceName)
+      if linkLocal != nil { log("Scoped IPv6 available") }
+    }
+    return
+  }
+  if existing, type == (lan6 ? 14 : 13), fast == nil {
+    guard let link = Fast(data, linkLocalInterface: lan6 ? wifi.interfaceName : nil) else {
+      stop("Existing Wi-Fi address unavailable"); return
+    }
+    fast = link
+    log("Testing existing Wi-Fi without association")
+    transfer(link)
+    return
+  }
+  guard !existing, type == 10, fast == nil, let g = try? JSONDecoder().decode(Credentials.self, from: data),
     g.ssid.range(of: "^DIRECT-[a-f0-9]{2}-MyTrans-[a-f0-9]{8}$", options: .regularExpression) != nil,
     g.pass.count == 32, g.pass.allSatisfy(\.isHexDigit),
     let link = Fast(g.offer)
@@ -249,6 +384,6 @@ bt.onFrame = { type, data in
   log("Received temporary group via Bluetooth, \(g.freq) MHz")
   DispatchQueue.global(qos: .userInitiated).async { scan(g) }
 }
-later(52) { stop("Timed out") }
-later(0.2) { bt.start() }
+later(28) { stop("Timed out") }
+later(0) { bt.start() }
 app.run()

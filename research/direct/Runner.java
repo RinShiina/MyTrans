@@ -3,10 +3,16 @@ package my.trans.direct;
 import android.app.Instrumentation;
 import android.bluetooth.*;
 import android.net.wifi.p2p.*;
+import android.net.wifi.ScanResult;
+import android.net.wifi.WifiAvailableChannel;
+import android.net.wifi.WifiManager;
 import android.os.*;
 import android.util.Base64;
 import java.io.IOException;
-import java.net.Inet4Address;
+import java.net.*;
+import android.net.*;
+import java.util.Collections;
+import java.util.HashSet;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -57,22 +63,49 @@ public class Runner extends Instrumentation {
           } catch (IOException ignored) {
           }
         };
-        timer.postDelayed(timeout, 45000);
+        timer.postDelayed(timeout, 25000);
         try {
           stage = "hello";
           Wire control = new Wire(socket.getInputStream(), socket.getOutputStream());
           expect(control, Wire.HELLO, 1, 0);
           control.frame(Wire.HELLO, new byte[] {1});
           expect(control, Wire.HELLO, 1, 0);
-          expect(control, 12);
-          stage = "initialize";
-          manager = getTargetContext().getSystemService(WifiP2pManager.class);
-          channel = manager.initialize(getTargetContext(), Looper.getMainLooper(), null);
-          try (WifiP2pManager.Channel owned = channel) {
-            if (owned == null) throw new IOException();
-            runGroup(control);
-          }
-          code = 0;
+          byte[] request = control.read();
+          if (request.length > 8 || (control.type != 12 && request.length != 0))
+            throw new IOException();
+          if (control.type == 16) {
+            stage = "keep network";
+            try (Fast v4 = new Fast(); Fast v6 = new Fast()) {
+              byte[] a = v4.offer(getTargetContext(), false);
+              byte[] b = existingV6(v6);
+              byte[] both = new byte[1 + a.length + b.length];
+              both[0] = (byte) a.length;
+              System.arraycopy(a, 0, both, 1, a.length);
+              System.arraycopy(b, 0, both, 1 + a.length, b.length);
+              control.frame(16, both);
+              serve(control, v4, v6);
+            }
+            report.putBoolean("removed", true);
+            code = 0;
+          } else if (control.type == 13 || control.type == 14) {
+            stage = "existing Wi-Fi";
+            try (Fast link = new Fast()) {
+              byte[] offer = control.type == 14 ? existingV6(link) : link.offer(getTargetContext(), false);
+              control.frame(control.type, offer);
+              serve(control, link);
+            }
+            report.putBoolean("removed", true);
+            code = 0;
+          } else if (control.type == 12) {
+            stage = "initialize";
+            manager = getTargetContext().getSystemService(WifiP2pManager.class);
+            channel = manager.initialize(getTargetContext(), Looper.getMainLooper(), null);
+            try (WifiP2pManager.Channel owned = channel) {
+              if (owned == null) throw new IOException();
+              runGroup(control, request);
+            }
+            code = 0;
+          } else throw new IOException();
         } finally {
           timer.removeCallbacks(timeout);
         }
@@ -117,7 +150,72 @@ public class Runner extends Instrumentation {
     }
   }
 
-  void runGroup(Wire control) throws Exception {
+  byte[] localV6(Fast link, String name) {
+    if (name != null) {
+      try {
+        NetworkInterface nic = NetworkInterface.getByName(name);
+        if (nic != null) {
+          for (InetAddress address : Collections.list(nic.getInetAddresses())) {
+            if (address instanceof Inet6Address && address.isLinkLocalAddress())
+              return link.offer(address);
+          }
+        }
+      } catch (SocketException | RuntimeException ignored) {
+      }
+    }
+    return new byte[] {1};
+  }
+
+  byte[] existingV6(Fast link) {
+    ConnectivityManager cm = getTargetContext().getSystemService(ConnectivityManager.class);
+    for (Network n : cm.getAllNetworks()) {
+      NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+      LinkProperties props = cm.getLinkProperties(n);
+      if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && props != null)
+        return localV6(link, props.getInterfaceName());
+    }
+    return new byte[] {1};
+  }
+
+  // Never detach an existing Wi-Fi client to get a wider channel. The peer
+  // shortlist is not authority to use a frequency. Android makes that decision.
+  int preferredFrequency(byte[] candidates) {
+    try {
+      ConnectivityManager cm = getTargetContext().getSystemService(ConnectivityManager.class);
+      for (Network n : cm.getAllNetworks()) {
+        NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+          report.putString("policy", "keep-station");
+          return 0;
+        }
+      }
+      WifiManager wm = getTargetContext().getSystemService(WifiManager.class);
+      if (!wm.is5GHzBandSupported()) return 0;
+      report.putString("policy", "system-5GHz");
+      if (Build.VERSION.SDK_INT < 34) return 0;
+      HashSet<Integer> usable = new HashSet<>();
+      try {
+        for (WifiAvailableChannel ch : wm.getUsableChannels(
+            ScanResult.WIFI_BAND_5_GHZ, WifiAvailableChannel.OP_MODE_WIFI_DIRECT_GO))
+          usable.add(ch.getFrequencyMhz());
+      } catch (UnsupportedOperationException | SecurityException e) {
+        return 0;
+      }
+      for (byte candidate : candidates) {
+        int channel = candidate & 255;
+        int freq = ScanResult.convertChannelToFrequencyMhzIfSupported(channel, ScanResult.WIFI_BAND_5_GHZ);
+        if (freq > 0 && usable.contains(freq)) {
+          report.putString("policy", "mutual-wide");
+          return freq;
+        }
+      }
+    } catch (RuntimeException ignored) {
+      // Unsupported channel query. Fall back to normal group creation.
+    }
+    return 0;
+  }
+
+  void runGroup(Wire control, byte[] candidates) throws Exception {
     stage = "preflight";
     if (group() != null || info().groupFormed) throw new IOException();
     String suffix = UUID.randomUUID().toString().substring(0, 8);
@@ -128,15 +226,31 @@ public class Runner extends Instrumentation {
     String band = args.getString("band", "auto");
     int b = band.equals("5") ? WifiP2pConfig.GROUP_OWNER_BAND_5GHZ :
         band.equals("2") ? WifiP2pConfig.GROUP_OWNER_BAND_2GHZ : WifiP2pConfig.GROUP_OWNER_BAND_AUTO;
-    WifiP2pConfig config = new WifiP2pConfig.Builder()
-        .setNetworkName(name).setPassphrase(password).setGroupOperatingBand(b)
-        .enablePersistentMode(false).build();
+    WifiP2pConfig.Builder builder = new WifiP2pConfig.Builder()
+        .setNetworkName(name).setPassphrase(password).enablePersistentMode(false);
+    int frequency = Integer.parseInt(args.getString("frequency", "0"));
+    boolean adaptive = frequency == 0 && band.equals("auto");
+    if (adaptive) {
+      frequency = preferredFrequency(candidates);
+      if ("system-5GHz".equals(report.getString("policy"))) b = WifiP2pConfig.GROUP_OWNER_BAND_5GHZ;
+    }
+    if (frequency == 0) builder.setGroupOperatingBand(b);
+    else builder.setGroupOperatingFrequency(frequency);
+    WifiP2pConfig config = builder.build();
     stage = "create";
     long start = SystemClock.elapsedRealtime();
     try {
-      change(config);
+      try {
+        change(config);
+      } catch (IOException refused) {
+        if (!adaptive || (frequency == 0 && b == WifiP2pConfig.GROUP_OWNER_BAND_AUTO)
+            || group() != null || info().groupFormed) throw refused;
+        report.putString("policy", "system-retry");
+        change(new WifiP2pConfig.Builder()
+            .setNetworkName(name).setPassphrase(password).enablePersistentMode(false).build());
+      }
       stage = "group ready";
-      for (int i = 0; i < 40; i++) {
+      for (int i = 0; i < 120; i++) {
         WifiP2pGroup g = group();
         WifiP2pInfo state = info();
         if (g != null && g.isGroupOwner() && name.equals(g.getNetworkName())
@@ -144,25 +258,28 @@ public class Runner extends Instrumentation {
           report.putLong("groupMs", SystemClock.elapsedRealtime() - start);
           report.putInt("freq", g.getFrequency());
           stage = "offer";
-          try (Fast link = new Fast()) {
+          try (Fast link = new Fast(); Fast v6 = new Fast()) {
             byte[] offer = link.offer(state.groupOwnerAddress);
             if (offer.length != 39) throw new IOException();
             JSONObject o = new JSONObject().put("ssid", name).put("pass", password)
                 .put("freq", g.getFrequency()).put("offer", Base64.encodeToString(offer, Base64.NO_WRAP));
             control.frame(10, o.toString().getBytes(StandardCharsets.UTF_8));
-            stage = "control";
-            Thread worker = new Thread(() -> transfer(link), "Direct test");
-            worker.start();
-            try {
-              expect(control, 11);
-            } finally {
-              worker.join(300);
-              worker.interrupt();
+            // Android may still be doing duplicate address detection. Let the
+            // Mac start joining immediately, then send a separate scoped offer.
+            for (int tick = 0; tick < 18; tick++) {
+              byte[] sibling = localV6(v6, g.getInterface());
+              if (sibling.length == 51) {
+                control.frame(14, sibling);
+                report.putLong("ipv6Ms", SystemClock.elapsedRealtime() - start);
+                break;
+              }
+              Thread.sleep(100);
             }
+            serve(control, link, v6);
           }
           return;
         }
-        Thread.sleep(150);
+        Thread.sleep(50);
       }
       throw new TimeoutException();
     } finally {
@@ -187,27 +304,53 @@ public class Runner extends Instrumentation {
     throw new TimeoutException();
   }
 
-  void transfer(Fast link) {
+  void serve(Wire control, Fast... links) throws Exception {
+    stage = "control";
+    byte[] selection = control.read();
+    if (control.type == 11 && selection.length == 0) return;
+    if (control.type == 17 && selection.length == 32768) {
+      control.frame(17, MessageDigest.getInstance("SHA-256").digest(selection));
+      expect(control, 11);
+      data = "verified";
+      return;
+    }
+    if (control.type != 15 || selection.length != 2 || selection[0] < 0
+        || selection[0] >= links.length || !links[selection[0]].ready) throw new IOException();
+    Fast chosen = links[selection[0]];
+    Thread worker = new Thread(() -> transfer(chosen.stream, selection[1] == 1), "Direct test");
+    worker.start();
     try {
-      while (!link.ready) Thread.sleep(20);
-      Wire w = link.stream;
-      data = "upload";
-      MessageDigest digest = MessageDigest.getInstance("SHA-256");
-      for (int i = 0; i < 128; i++) {
-        byte[] packet = w.read();
-        if (w.type != Wire.CHUNK || packet.length != Wire.LIMIT) throw new IOException();
-        digest.update(packet);
+      expect(control, 11);
+    } finally {
+      worker.join(300);
+      worker.interrupt();
+    }
+  }
+
+  void transfer(Wire w, boolean tune) {
+    try {
+      int[] sizes = tune ? new int[] {256, 64, 256, 64, 64, 256, 64, 256} : new int[] {256};
+      for (int kib : sizes) {
+        int length = kib << 10;
+        int count = ((tune ? 8 : 32) << 20) / length;
+        data = "upload";
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        for (int i = 0; i < count; i++) {
+          byte[] packet = w.read();
+          if (w.type != Wire.CHUNK || packet.length != length) throw new IOException();
+          digest.update(packet);
+        }
+        w.frame(Wire.ACK, digest.digest());
+        data = "download";
+        byte[] block = new byte[length];
+        new SecureRandom().nextBytes(block);
+        for (int i = 0; i < count; i++) {
+          digest.update(block);
+          w.frame(Wire.CHUNK, block);
+        }
+        w.frame(Wire.END, digest.digest());
+        expect(w, Wire.ACK);
       }
-      w.frame(Wire.ACK, digest.digest());
-      data = "download";
-      byte[] block = new byte[Wire.LIMIT];
-      new SecureRandom().nextBytes(block);
-      for (int i = 0; i < 128; i++) {
-        digest.update(block);
-        w.frame(Wire.CHUNK, block);
-      }
-      w.frame(Wire.END, digest.digest());
-      expect(w, Wire.ACK);
       data = "verified";
     } catch (InterruptedException ignored) {
     } catch (Exception error) {

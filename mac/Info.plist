@@ -6,7 +6,7 @@
 <key>CFBundleExecutable</key><string>MyTrans</string>
 <key>CFBundleIconFile</key><string>MyTrans</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>2d2</string>
+<key>CFBundleVersion</key><string>2d3</string>
 <key>CFBundleShortVersionString</key><string>0.2</string>
 <key>LSUIElement</key><true/>
 <key>NSBluetoothAlwaysUsageDescription</key><string>连接你指定的已配对设备，直接收发文件和文字。</string>

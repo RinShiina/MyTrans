@@ -37,7 +37,8 @@ final class Fast implements Closeable {
   }
 
   byte[] offer(InetAddress ip) {
-    if (!(ip instanceof Inet4Address)) return new byte[] {1};
+    if (!(ip instanceof Inet4Address) && !(ip instanceof Inet6Address && ip.isLinkLocalAddress()))
+      return new byte[] {1};
     try {
       listener = new ServerSocket(0, 1, ip);
       new SecureRandom().nextBytes(key);

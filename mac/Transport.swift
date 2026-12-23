@@ -20,21 +20,41 @@ final class Fast {
   var tx: UInt64 = 0, rx: UInt64 = 0
   var failed: (() -> Void)?
   var onFrame: ((UInt8, Data) -> Void)?
-  init?(_ offer: Data, localPort: UInt16? = nil) {
+  init?(_ offer: Data, localPort: UInt16? = nil, linkLocalInterface: String? = nil) {
+    guard offer.first == 1 else { return nil }
     let a = [UInt8](offer)
-    guard a.count == 39,
-      localPort != nil || a[1] == 10 || (a[1] == 192 && a[2] == 168)
-        || (a[1] == 172 && (16...31).contains(a[2])),
-      let port = NWEndpoint.Port(rawValue: localPort ?? (UInt16(a[5]) * 256 + UInt16(a[6])))
-    else { return nil }
+    let host: NWEndpoint.Host
+    let end: Int
+    if let name = linkLocalInterface {
+      guard localPort == nil, a.count == 51, a[1] == 0xfe, a[2] & 0xc0 == 0x80,
+        if_nametoindex(name) != 0 else { return nil }
+      let address = stride(from: 1, to: 17, by: 2).map {
+        String(UInt16(a[$0]) << 8 | UInt16(a[$0 + 1]), radix: 16)
+      }.joined(separator: ":")
+      guard let ip = IPv6Address(address + "%" + name) else { return nil }
+      host = .ipv6(ip)
+      end = 17
+    } else {
+      guard a.count == 39,
+        localPort != nil || a[1] == 10 || (a[1] == 192 && a[2] == 168)
+          || (a[1] == 172 && (16...31).contains(a[2])) else { return nil }
+      host = NWEndpoint.Host(a[1...4].map(String.init).joined(separator: "."))
+      end = 5
+    }
+    let number = localPort ?? (UInt16(a[end]) * 256 + UInt16(a[end + 1]))
+    guard number > 0, let port = NWEndpoint.Port(rawValue: number) else { return nil }
     key = SymmetricKey(data: offer.suffix(32))
     let opts = NWProtocolTCP.Options()
     opts.noDelay = true
     let params = NWParameters(tls: nil, tcp: opts)
-    params.requiredInterfaceType = localPort == nil ? .wifi : .loopback
+    // A scoped IPv6 literal already identifies the interface. Requiring a
+    // default Wi-Fi path as well can wait for DHCP on a local-only network.
+    if linkLocalInterface == nil {
+      params.requiredInterfaceType = localPort == nil ? .wifi : .loopback
+    }
     params.preferNoProxies = true
     conn = NWConnection(
-      host: NWEndpoint.Host(a[1...4].map(String.init).joined(separator: ".")), port: port,
+      host: host, port: port,
       using: params)
   }
   func start() {
@@ -144,14 +164,23 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
     var u = uuid.uuid
     return IOBluetoothSDPUUID(data: withUnsafeBytes(of: &u) { Data($0) })
   }
+  private var targeted = false
   func query() {
     stage = .query
     onState?("正在查找手机服务")
-    if device.performSDPQuery(self, uuids: [serviceID]) != 0 {
-      end("蓝牙服务不可用")
-      return
+    // On some Macs the UUID-filtered query misses its callback. Try a
+    // general query first and use the filtered query for missing records.
+    let result = targeted
+      ? device.performSDPQuery(self, uuids: [serviceID]) : device.performSDPQuery(self)
+    if result != 0 {
+      if targeted { return end("蓝牙服务不可用") }
+      targeted = true
+      return query()
     }
-    later(5) { [weak self] in if self?.stage == .query { self?.dial() } }
+    let attempt = targeted
+    later(5) { [weak self] in
+      if let self, self.stage == .query && self.targeted == attempt { self.dial() }
+    }
   }
   @objc func sdpQueryComplete(_ device: IOBluetoothDevice, status: IOReturn) {
     if stage == .query { dial() }
@@ -159,7 +188,11 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
   func dial() {
     var id: BluetoothRFCOMMChannelID = 0
     guard let r = device.getServiceRecord(for: serviceID), r.getRFCOMMChannelID(&id) == 0, id > 0
-    else { return end("请在手机开启接收") }
+    else {
+      if targeted { return end("请在手机开启接收") }
+      targeted = true
+      return query()
+    }
     stage = .dial
     onState?("正在建立蓝牙连接")
     if device.openRFCOMMChannelAsync(&channel, withChannelID: id, delegate: self) != 0 {

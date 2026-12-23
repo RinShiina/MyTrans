@@ -21,13 +21,13 @@ def path():
 
 
 def main():
-    if sys.argv[1:] != ["--join"]:
-        sys.exit("Pass --join to allow a temporary Wi-Fi change.")
+    if sys.argv[1:] not in (["--join"], ["--safe"]):
+        sys.exit("Use --safe to keep Wi-Fi, or --join to allow a temporary change.")
     original = path()
     if not original or not original[2]:
         sys.exit("No default IPv4 path for comparison.")
     start = time.monotonic()
-    job = subprocess.Popen([str(Path(__file__).resolve().with_name("run.sh")), "--join"])
+    job = subprocess.Popen([str(Path(__file__).resolve().with_name("run.sh")), sys.argv[1]])
     left = back = None
     while time.monotonic() - start < 105:
         current = path()
@@ -45,6 +45,8 @@ def main():
         print(f"Original interface, gateway, IPv4 restored after {back-left:.2f}s")
     elif not left:
         print("No change in default IPv4 path observed")
+    if left and sys.argv[1] == "--safe":
+        sys.exit("Default IPv4 path changed during the no-switch test.")
     if path() != original:
         sys.exit("Check your network. Original IPv4 path not observed.")
     sys.exit(job.poll() if job.poll() is not None else 1)

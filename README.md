@@ -1,5 +1,7 @@
 # MyTrans
 
+当前是开发分支。查看[与 v0.1 的差异及实测](research/development.md)，或切换到[已发布的 v0.1](https://github.com/RinShiina/MyTrans/tree/v0.1)。
+
 在 Mac 菜单栏和 Android 分享面板之间收发文件、图片和文字。两台设备先用系统蓝牙配对，以后打开应用即可重连。无需账户、云端服务或共同的 Wi-Fi。
 
 ## 使用
@@ -53,7 +55,7 @@ Mac 使用本机临时签名。Android 首次构建会在 `~/Library/Application
 ## 协议和实验
 
 - [传输协议与实测](research/protocol.md) 记录分帧、校验、连接方式和吞吐对照。
-- [多路径调度](research/multipath.md) 是独立仿真。生产代码不做多路分流。
+- [多路径调度](research/multipath.md) 和[真机补发实验](research/device/README.md)独立于日常客户端，客户端不做多路分流。
 - `./tests/codec/test.sh` 用 Swift 和 Java 双向检查压缩兼容性、长度边界和畸形输入。
 - `python3 research/multipath.py` 运行离线仿真及其自检。
 

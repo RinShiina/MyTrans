@@ -17,7 +17,8 @@ app.setActivationPolicy(.prohibited)
 let join = args.contains("--join")
 let peerMode = args.contains("--peer")
 let lan6 = args.contains("--lan6") || peerMode
-let safe = args.contains("--safe")
+let auto = args.contains("--auto")
+let safe = args.contains("--safe") || auto
 let existing = args.contains("--lan") || lan6 || safe
 let window = Int(ProcessInfo.processInfo.environment["WINDOW"] ?? "4") ?? 4
 guard (1...16).contains(window) else { exit(2) }
@@ -45,9 +46,11 @@ struct Credentials: Decodable {
   let freq: Int
 }
 let bt = Transport(phone, fast: false)
+let incoming = ProcessInfo.processInfo.environment["BT_INIT"] == "phone" ? Incoming(bt) : nil
 var reverse: Reverse?
 var fast: Fast?
 var linkLocal: Fast?
+var peerLink: Fast?
 var selected = false
 var fallback = false
 var fallbackSample = Data()
@@ -87,9 +90,11 @@ func stop(_ message: String, ok: Bool = false) {
   reverse?.close()
   fast?.close()
   linkLocal?.close()
+  peerLink?.close()
   let quit = { () -> Void in
     bt.onEnd = nil
     bt.end("")
+    incoming?.close()
     let clean = forgetTemporaryNetwork()
     if temporaryNetwork != nil { log("Temporary network removed: \(clean)") }
     exit(ok && clean ? 0 : 1)
@@ -144,15 +149,24 @@ let smallDigest = tune ? checksum(small) : Data()
 func keepNetwork() {
   guard !done && !selected && !fallback else { return }
   fallback = true
+  for (name, candidate) in [("IPv4", fast), ("IPv6", linkLocal), ("peer", peerLink)] {
+    if let path = candidate?.conn.currentPath {
+      log("\(name) before fallback: " + (path.status == .unsatisfied
+        ? "unsatisfied (\(path.unsatisfiedReason))" : "\(path.status)"))
+    }
+  }
   fast?.close()
   linkLocal?.close()
+  peerLink?.close()
   log("Existing network unreachable, keeping Wi-Fi and using Bluetooth")
   fallbackSample = block.prefix(32768)
   bt.send(17, fallbackSample)
   later(4) { if !done { stop("No Bluetooth receipt") } }
 }
 
-func transfer(_ link: Fast, secondary: Bool = false) {
+enum Candidate: UInt8 { case primary = 0, local = 1, peer = 2 }
+
+func transfer(_ link: Fast, via route: Candidate = .primary) {
   var since = now(), received = 0, sent = 0, hash = SHA256()
   enum Phase { case hello, upload, download, finishing }
   var phase = Phase.hello
@@ -180,22 +194,22 @@ func transfer(_ link: Fast, secondary: Bool = false) {
     log(String(format: "%@ SHA256 OK %.2f MiB/s", name, Double(mib) / (now() - since)))
   }
   // Limit slow associations and stalled data phases independently.
-  if !secondary && !safe {
+  if route == .primary && !safe {
     later(2.5) { if !selected { stop("Handshake timed out") } }
   }
   link.failed = {
     guard !done else { return }
-    log("Channel failed before selection: \(!selected), scoped: \(secondary)")
-    if phase != .hello || (!safe && !secondary && linkLocal == nil) { stop("Wi-Fi channel closed") }
+    log("Channel failed before selection: \(!selected), route: \(route)")
+    if phase != .hello || (!safe && route == .primary && linkLocal == nil) { stop("Wi-Fi channel closed") }
   }
   link.onFrame = { type, bytes in
     switch (phase, type) {
     case (.hello, 0) where bytes == Data([1]):
       guard !selected && !fallback && !done else { link.close(); return }
       selected = true
-      if secondary { fast?.close() } else { linkLocal?.close() }
-      bt.send(15, Data([secondary ? 1 : 0, tune ? 1 : 0]))
-      let ip = secondary || lan6 ? "IPv6" : "IPv4"
+      for other in [fast, linkLocal, peerLink] where other !== link { other?.close() }
+      bt.send(15, Data([route.rawValue, tune ? 1 : 0]))
+      let ip = route == .peer || peerMode ? "peer IPv6" : (route == .local || lan6 ? "IPv6" : "IPv4")
       log("Encrypted TCP ready via " + ip + ", " + radio(wifi.wlanChannel()))
       startRound()
     case (.upload, 5) where sent == count && bytes == digest:
@@ -338,7 +352,7 @@ func scan(_ group: Credentials) {
       later(0.18) {
         if let peer = linkLocal, !done && !selected {
           log("Trying scoped IPv6 before DHCP")
-          transfer(peer, secondary: true)
+          transfer(peer, via: .local)
         }
       }
     }
@@ -372,6 +386,12 @@ bt.onReady = { _ in
       log("Phone connected, verifying HELLO")
       transfer(link)
     }, failed: { stop("Reverse listener failed or expired") })
+  } else if auto {
+    // Test fixture only: allow an external system session to become available
+    // after RFCOMM is established. Default negotiation has no artificial wait.
+    guard let delay = Double(ProcessInfo.processInfo.environment["AUTO_DELAY"] ?? "0"),
+      (0...8).contains(delay) else { stop("Invalid fixture delay"); return }
+    later(delay) { if !done { bt.send(21, Data()) } }
   } else if peerMode {
     bt.send(19, Data())
   } else if existing {
@@ -394,13 +414,25 @@ bt.onFrame = { type, data in
   if safe {
     if type == 17 && fallback && data == Data(SHA256.hash(data: fallbackSample)) {
       stop("32 KiB Bluetooth SHA256 OK with no Wi-Fi change", ok: true)
-    } else if type == 16 && fast == nil && linkLocal == nil && data.count >= 2 {
+    } else if auto && type == 21 && fast == nil && linkLocal == nil && peerLink == nil && !fallback {
+      guard let offers = Offers(data) else { stop("Invalid automatic route offers"); return }
+      fast = Fast(offers.ipv4)
+      linkLocal = Fast(offers.ipv6, linkLocalInterface: wifi.interfaceName)
+      peerLink = Fast(offers.peer, linkLocalInterface:
+        ProcessInfo.processInfo.environment["MAC_IF"] ?? "awdl0", peerToPeer: true)
+      log("Available: IPv4=\(fast != nil), IPv6=\(linkLocal != nil), peer=\(peerLink != nil)")
+      if let fast { transfer(fast) }
+      if let linkLocal { transfer(linkLocal, via: .local) }
+      if let peerLink { transfer(peerLink, via: .peer) }
+      if fast == nil && linkLocal == nil && peerLink == nil { keepNetwork() }
+      else { later(1.2, keepNetwork) }
+    } else if !auto && type == 16 && fast == nil && linkLocal == nil && data.count >= 2 {
       let split = 1 + Int(data[0])
       guard split < data.count else { stop("Invalid candidate size"); return }
       fast = Fast(Data(data[1..<split]))
       linkLocal = Fast(Data(data.dropFirst(split)), linkLocalInterface: wifi.interfaceName)
       if let fast { transfer(fast) }
-      if let linkLocal { transfer(linkLocal, secondary: true) }
+      if let linkLocal { transfer(linkLocal, via: .local) }
       later(1.2, keepNetwork)
     } else { stop("Unexpected control frame") }
     return
@@ -439,5 +471,5 @@ bt.onFrame = { type, data in
   DispatchQueue.global(qos: .userInitiated).async { scan(g) }
 }
 later(28) { stop("Timed out") }
-later(0) { bt.start() }
+later(0) { if let incoming { incoming.start() } else { bt.start() } }
 app.run()

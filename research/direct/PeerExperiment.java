@@ -17,6 +17,7 @@ final class PeerExperiment implements AutoCloseable {
   private volatile boolean lost;
   private boolean watching;
   private WifiAwareSession aware;
+  private SharingScan scan;
   private final ConnectivityManager.NetworkCallback callback =
       new ConnectivityManager.NetworkCallback() {
         public void onAvailable(Network n) { original.complete(n); }
@@ -48,6 +49,10 @@ final class PeerExperiment implements AutoCloseable {
     WifiManager wm = ctx.getSystemService(WifiManager.class);
     result.putBoolean("dualStaLocalOnly", wm.isStaConcurrencyForLocalOnlyConnectionsSupported());
     if ("aware".equals(policy)) publish(ctx);
+    if ("scan".equals(policy)) {
+      scan = new SharingScan(ctx, result);
+      scan.start();
+    }
   }
 
   private void publish(Context ctx) throws Exception {
@@ -79,6 +84,7 @@ final class PeerExperiment implements AutoCloseable {
 
   public void close() {
     if (aware != null) aware.close();
+    if (scan != null) scan.close();
     if (!watching) return;
     Network first = original.getNow(null);
     NetworkCapabilities caps = first == null ? null : cm.getNetworkCapabilities(first);

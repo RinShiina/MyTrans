@@ -32,6 +32,34 @@
 
 这些实验没有找到能独立建立并维持这条链路的公开接口。此机的系统分享服务要求签名权限。Wi-Fi Aware 使用不同的发现机制。Android 的网络请求也无法强制系统保留这条 5 GHz 连接。[三星对 S26 的说明](https://www.samsung.com/pk/support/mobile-devices/wi-fi-connection-is-disconnected-or-drops-when-enabled-share-with-apple-devices-option-while-using-quick-share/)提到搜索 Apple 设备可能断开 5 GHz 或 6 GHz Wi-Fi。本次现场没有可用的已保存 2.4 GHz 网络，尚未验证该频段能否共存。
 
+### 能否用发现服务代替分享面板
+
+按 [Google Quick Share 的公开说明](https://github.com/google/nearby/blob/main/sharing/android/README.md#slice-api)订阅附近设备扫描。用户在系统提示中授权后，实验程序只记录授权状态、扫描状态和更新次数，不选择接收人。Android 从 API 35 起已弃用 [SliceManager](https://developer.android.com/reference/android/app/slice/SliceManager)，这里只用它验证发现服务能否激活链路。
+
+| 已获授权的扫描场景 | 观察结果 |
+|---|---|
+| 手机仅订阅扫描 | 12 秒内没有对等接口 |
+| Mac 同时打开 Finder 隔空投送 | 12 秒内没有对等接口 |
+| 手机把 MyTrans Lab 界面放在前台 | 12 秒内没有对等接口 |
+| 手机打开快速分享，开始监听后退出面板，保持扫描订阅 | 约 1 秒后对等地址消失，握手失败，约 12.7 秒后重连原 Wi-Fi |
+
+前三轮手机保持原 Wi-Fi。系统日志确认扫描已启动，级别为 `MIDGROUND`。最后一轮退出面板时从 `FOREGROUND` 降回 `MIDGROUND`。每个场景各测一次。当前系统上，订阅扫描未能独立创建或维持这条链路。
+
+### 自动选路实测
+
+`--auto` 通过配对蓝牙协商现网 IPv4、现网链路本地 IPv6 和已存在的对等 IPv6。每条候选路径有独立的监听端口和一次性密钥。Mac 并发尝试，采用最先完成加密握手的一条，关闭其他尝试。没有候选时立即回退，有候选但 1.2 秒内没有完成握手就回退蓝牙。实验程序不会打开快速分享或切换 Wi-Fi。
+
+两次成功的对等测试中，实验人员另外打开了手机快速分享面板。两次都只有对等路径可用，每向传输 32 MiB 并通过 SHA-256 校验，Mac 默认 IPv4 路径未见变化。手机断开原 5 GHz Wi-Fi，退出面板后自动重连。
+
+| 蓝牙发起方 | 打开快速分享的时机 | Mac → 手机 | 手机 → Mac | 退出面板至手机重连 |
+|---|---|---:|---:|---:|
+| Mac | 蓝牙就绪后打开，额外等 3 秒再协商 | 29.44 MiB/s | 20.81 MiB/s | 12.55 秒 |
+| 手机 | 测试前约 2 秒打开 | 42.05 MiB/s | 30.60 MiB/s | 12.43 秒 |
+
+第二轮从收到候选地址到加密握手完成约 0.14 秒，未计入打开面板或蓝牙建连。两轮起始条件不同，无法据此判断哪一端发起蓝牙更快。仍需验证多条路径同时可达的情况。首个握手成功只表示可达，无法预测整批传输耗时。当前只在传输前选择一条链路，尚未实现传输途中迁移或多路聚合。
+
+快速分享运行期间曾观察到手机 RFCOMM 监听通道变化，Mac 缓存的服务记录仍指向旧通道。为此增加了手机主动连接 Mac 临时服务的对照。固定首选通道的一个批次成功 2/4。每轮随机申请通道后，调试构建连续通过 5 轮，优化构建通过 5/6。优化构建成功的 5 轮都在现网握手超时后用蓝牙校验了 32 KiB 数据，另 1 轮手机在蓝牙 HELLO 阶段出错，Mac 等待连接超时。尚未定位该次失败原因。
+
 ### 其他对照
 
 - Mac 的 CoreWLAN 仅列出一个普通 Wi-Fi 接口。主接口确认找到 2.4 GHz、5 GHz 临时组后，其他被测接口仍无可用扫描结果。同频 5300 MHz 的建组请求被手机系统拒绝。这些结果只限于本次环境。
@@ -108,6 +136,25 @@ PHONE_IF=mosey0 MAC_IF=awdl0 PEER_DELAY=2 python3 -u research/direct/observe.py 
 `WIFI_POLICY=observe` 为默认值，记录原网络有没有丢失。用 `WIFI_POLICY=hold` 在分享前申请保留带互联网能力的 Wi-Fi。用 `WIFI_POLICY=aware` 测试独立发布服务时不要打开面板。如果目标接口没有出现或传输中断，测试命令会返回非零状态。`originalWifi=present` 只表示观测到原网络仍存在，不保证互联网可用。
 
 `PEER_DELAY` 控制拿到监听地址后的等待时间，默认 2 秒，范围 0 至 10 秒。`observe.py` 仅检查默认 IPv4 路径，接口字节计数和外网访问为独立的对照观测。
+
+### 复现扫描和自动选路
+
+首次测试扫描时，解锁手机并运行下面的第一条命令，点「检查附近设备」，按系统提示授权。保持快速分享面板关闭，分别测试后台订阅和前台界面。没有对等接口时，命令按预期以非零状态退出。实验结束会取消订阅。
+
+```sh
+"$adb" -d shell am start --user 0 -n my.trans.direct/.ScanPermission
+PHONE_IF=mosey0 WIFI_POLICY=scan python3 research/direct/observe.py --peer
+PHONE_IF=mosey0 WIFI_POLICY=scan-visible python3 research/direct/observe.py --peer
+```
+
+自动选路可以直接运行，也可先打开快速分享面板来验证已有的对等链路。按本机实际接口名调整 `PHONE_IF` 和 `MAC_IF`。默认 Mac 发起蓝牙连接，设置 `BT_INIT=phone` 可反向连接。若需在蓝牙连接后手动打开面板，设置 `AUTO_DELAY=3` 给操作留出时间，默认不等待。
+
+```sh
+python3 research/direct/observe.py --auto
+BT_INIT=phone PHONE_IF=mosey0 MAC_IF=awdl0 python3 research/direct/observe.py --auto
+swiftc -swift-version 5 research/direct/Offers.swift research/direct/tests/main.swift -o .build/direct/offers
+.build/direct/offers
+```
 
 ### 复现 Wi-Fi Direct 切网
 

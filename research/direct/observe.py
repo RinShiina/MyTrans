@@ -21,7 +21,7 @@ def path():
 
 
 def main():
-    modes = ("--scan", "--interfaces", "--join", "--lan", "--lan6", "--safe", "--reverse", "--peer")
+    modes = ("--scan", "--interfaces", "--join", "--lan", "--lan6", "--safe", "--auto", "--reverse", "--peer")
     if len(sys.argv) != 2 or sys.argv[1] not in modes:
         sys.exit("Choose one of " + ", ".join(modes))
     original = path()

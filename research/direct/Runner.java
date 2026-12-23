@@ -42,20 +42,53 @@ public class Runner extends Instrumentation {
     return s.toString();
   }
 
+  private boolean matches(BluetoothDevice device) throws Exception {
+    if (device.getBondState() != BluetoothDevice.BOND_BONDED) return false;
+    String address = device.getAddress().replace(":", "").toLowerCase(Locale.ROOT);
+    String id = hex(MessageDigest.getInstance("SHA-256").digest(
+        address.getBytes(StandardCharsets.US_ASCII)));
+    return id.equals(args.getString("peer"));
+  }
+
+  private BluetoothSocket dialMac(BluetoothAdapter adapter) throws Exception {
+    stage = "dial paired Mac";
+    for (BluetoothDevice device : adapter.getBondedDevices()) {
+      if (!matches(device)) continue;
+      // A transient connect error must not burn the entire listener window.
+      Handler timer = new Handler(Looper.getMainLooper());
+      for (int attempt = 1; attempt <= 3; attempt++) {
+        report.putInt("dialAttempts", attempt);
+        BluetoothSocket link = device.createRfcommSocketToServiceRecord(Wire.ID);
+        Runnable timeout = () -> {
+          try { link.close(); } catch (IOException ignored) {}
+        };
+        timer.postDelayed(timeout, 3500);
+        try {
+          link.connect();
+          return link;
+        } catch (IOException e) {
+          link.close();
+          if (attempt == 3) throw e;
+        } finally {
+          timer.removeCallbacks(timeout);
+        }
+        Thread.sleep(400L * attempt);
+      }
+    }
+    throw new IOException();
+  }
+
   public void onStart() {
     int code = 1;
     try {
       stage = "listen";
       BluetoothAdapter adapter = getTargetContext().getSystemService(BluetoothManager.class).getAdapter();
-      try (BluetoothServerSocket server =
+      boolean dial = "phone".equals(args.getString("initiator"));
+      try (BluetoothServerSocket server = dial ? null :
               adapter.listenUsingRfcommWithServiceRecord("MyTrans Direct Lab", Wire.ID);
-          BluetoothSocket socket = server.accept(30000)) {
+          BluetoothSocket socket = dial ? dialMac(adapter) : server.accept(30000)) {
         stage = "peer";
-        BluetoothDevice device = socket.getRemoteDevice();
-        String address = device.getAddress().replace(":", "").toLowerCase(Locale.ROOT);
-        String id = hex(MessageDigest.getInstance("SHA-256").digest(address.getBytes(StandardCharsets.US_ASCII)));
-        if (!id.equals(args.getString("peer")) || device.getBondState() != BluetoothDevice.BOND_BONDED)
-          throw new IOException();
+        if (!matches(socket.getRemoteDevice())) throw new IOException();
         Handler timer = new Handler(Looper.getMainLooper());
         Runnable timeout = () -> {
           try {
@@ -81,6 +114,23 @@ public class Runner extends Instrumentation {
             code = 0;
           } else if (request.length > 8 || (control.type != 12 && request.length != 0)) {
             throw new IOException();
+          } else if (control.type == 21) {
+            stage = "available links";
+            try (Fast v4 = new Fast(); Fast v6 = new Fast(); Fast peer = new Fast()) {
+              byte[][] offers = {
+                v4.offer(getTargetContext(), false), existingV6(v6),
+                localV6(peer, args.getString("peerInterface"))
+              };
+              java.io.ByteArrayOutputStream packet = new java.io.ByteArrayOutputStream();
+              for (byte[] entry : offers) {
+                packet.write(entry.length);
+                packet.write(entry);
+              }
+              control.frame(21, packet.toByteArray());
+              serve(control, v4, v6, peer);
+            }
+            report.putBoolean("removed", true);
+            code = 0;
           } else if (control.type == 16) {
             stage = "keep network";
             try (Fast v4 = new Fast(); Fast v6 = new Fast()) {
@@ -99,12 +149,24 @@ public class Runner extends Instrumentation {
             stage = "Wi-Fi policy";
             try (PeerExperiment experiment = new PeerExperiment(getTargetContext(), report);
                 Fast link = new Fast()) {
-              experiment.start(getTargetContext(), args.getString("policy", "observe"));
-              stage = "peer interface";
-              control.frame(20, new byte[0]);
-              byte[] offer = peerOffer(link, args.getString("peerInterface"));
-              control.frame(14, offer);
-              serve(control, link);
+              String policy = args.getString("policy", "observe");
+              android.app.Activity visible = null;
+              if ("scan-visible".equals(policy)) {
+                visible = startActivitySync(new android.content.Intent(getTargetContext(), ScanPermission.class)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .putExtra("observeOnly", true));
+                report.putBoolean("visible", visible.hasWindowFocus());
+              }
+              try {
+                experiment.start(getTargetContext(), visible == null ? policy : "scan");
+                stage = "peer interface";
+                control.frame(20, new byte[0]);
+                byte[] offer = peerOffer(link, args.getString("peerInterface"));
+                control.frame(14, offer);
+                serve(control, link);
+              } finally {
+                if (visible != null) runOnMainSync(visible::finish);
+              }
             }
             report.putBoolean("removed", true);
             code = 0;

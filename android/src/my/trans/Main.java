@@ -19,7 +19,7 @@ public class Main extends Activity {
   TextView state, connectionHint, device, copy, send, files, enableReceiver, more;
   private PopupMenu actions;
   private MenuItem quickShare, nearby, stopReceiver;
-  Session restoreTarget;
+  Session restoreTarget, pendingAcceleration;
   boolean waiting, sizing;
   EditText field;
   SharedPreferences prefs;
@@ -246,6 +246,11 @@ public class Main extends Activity {
 
   private static final String QUICK_SHARE = "com.samsung.android.app.sharelive";
 
+  static Intent peerPanel() {
+    return new Intent(Intent.ACTION_SEND).setPackage(QUICK_SHARE).setType("text/plain")
+        .putExtra(Intent.EXTRA_TEXT, "MyTrans · 保持此面板打开，无需选择设备");
+  }
+
   private ClipData selectedFiles() {
     ClipData clip = ClipData.newRawUri("MyTrans", items.get(0));
     for (int n = 1; n < items.size(); n++) clip.addItem(new ClipData.Item(items.get(n)));
@@ -408,7 +413,8 @@ public class Main extends Activity {
     if (!expanded) return;
     Session session = Link.session;
     if (session != null && session.temporary) {
-      connectionHint.setText("正在使用临时 Wi-Fi。停止后可重新选择同一文件续传。");
+      connectionHint.setText(session.probing ? "正在检查可用的无线连接。"
+          : "正在使用临时 Wi-Fi。停止后可重新选择同一文件续传。");
       return;
     }
     switch (mode) {
@@ -416,7 +422,9 @@ public class Main extends Activity {
         connectionHint.setText("文件走数据线，无需 Wi-Fi。适合大文件，请保持插线并开启蓝牙。");
         break;
       case WIRELESS:
-        connectionHint.setText("文件走现有 Wi-Fi，适合大文件。请保持两端网络互通，并开启蓝牙。");
+        connectionHint.setText(session != null && session.peerActive
+            ? "正在通过 AWDL 加速，请保持快速分享面板打开。"
+            : "文件走现有 Wi-Fi，适合大文件。请保持两端网络互通，并开启蓝牙。");
         break;
       case BLUETOOTH:
         if (session != null && session.directCapable)
@@ -439,13 +447,25 @@ public class Main extends Activity {
     Session session = Link.session;
     boolean temporary = session != null && session.temporary;
     boolean sending = session != null && (session.queued || session.sending);
+    if (pendingAcceleration != null) {
+      if (pendingAcceleration.accelerated) {
+        pendingAcceleration = null;
+        if (sharing) { finish(); return; }
+        recreate();
+        return;
+      } else if (pendingAcceleration != session) pendingAcceleration = null;
+      else if (!temporary && !sending && session.accelerationCode >= 0) {
+        pendingAcceleration = null;
+        showChoices(session, session.accelerationCode);
+      }
+    }
     restoreTarget = temporary ? session : null;
     nearby.setVisible(prefs.contains("peer") && needsNearby());
     stopReceiver.setVisible(Link.active);
     boolean showMore = !temporary && actions.getMenu().hasVisibleItems();
     if (!showMore) actions.dismiss();
     more.setVisibility(showMore ? View.VISIBLE : View.GONE);
-    send.setText(temporary ? "停止传输并恢复网络"
+    send.setText(temporary ? (session.probing ? "取消" : "停止传输并恢复网络")
         : items.isEmpty() ? "发送文字" : "发送 " + items.size() + " 个文件");
     send.setEnabled(temporary || (!waiting && !sizing && !sending));
     send.setAlpha(send.isEnabled() ? 1f : 0.5f);
@@ -506,8 +526,8 @@ public class Main extends Activity {
     }
     Session session = Link.session;
     if (session == null || session.temporary || session.queued || session.sending || sizing) return;
-    if (items.isEmpty() || Link.mode != Link.Mode.BLUETOOTH || !session.directCapable
-        || !DirectGroup.available(this)) {
+    if (items.isEmpty() || Link.mode != Link.Mode.BLUETOOTH || !prefs.getBoolean("fast", true)
+        || (!session.extended && (!session.directCapable || !DirectGroup.available(this)))) {
       sendDirect(session, Session.NORMAL);
       return;
     }
@@ -521,19 +541,48 @@ public class Main extends Activity {
         if (isFinishing() || isDestroyed()) return;
         draw();
         if (!hasWindowFocus() || !selected.equals(items)) return;
-        if (!large || session.idleMac) {
+        if (!large || session.extended || session.idleMac) {
           sendDirect(session, large ? Session.IF_IDLE : Session.NORMAL);
           return;
         }
-        new AlertDialog.Builder(this)
-            .setTitle("临时切网加速？")
-            .setMessage("Mac 会暂时离开当前 Wi-Fi，传完将尝试恢复。中途恢复网络会停止传输。")
-            .setPositiveButton("临时切网加速", (d, which) -> sendDirect(session, Session.ALLOW_SWITCH))
-            .setNegativeButton("仍用蓝牙", (d, which) -> sendDirect(session, Session.NORMAL))
-            .setNeutralButton("取消", null)
-            .show();
+        showChoices(session, 6);
       });
     }, "File sizes").start();
+  }
+
+  private void showChoices(Session session, int code) {
+    if (isFinishing() || isDestroyed()) return;
+    boolean direct = code != 7 && session.directCapable && DirectGroup.available(this);
+    String help = direct ? "Mac 会暂时离开当前 Wi-Fi，传完将尝试恢复。中途恢复网络会停止传输。"
+        : "蓝牙传输大文件较慢，也可以稍后重试。";
+    if (session.panelSupported && code != 7) {
+      String[] actions = direct ? new String[] {"保留 Mac 网络（打开快速分享）", "临时切网（Mac 暂时离线）", "用蓝牙发送"}
+          : new String[] {"保留 Mac 网络（打开快速分享）", "用蓝牙发送"};
+      new AlertDialog.Builder(this)
+          .setTitle(code == 6 ? "选择无线加速方式" : session.accelerationError)
+          .setItems(actions, (d, index) -> {
+            if (index == 0) {
+              if (Link.session != session || session.busy()) return;
+              try {
+                startActivity(peerPanel());
+                toast("保持快速分享打开，无需选择设备。手机 Wi-Fi 可能暂时断开。");
+                sendDirect(session, Session.KEEP_WIFI);
+              } catch (ActivityNotFoundException | SecurityException e) {
+                toast("无法打开快速分享");
+              }
+            } else if (direct && index == 1) sendDirect(session, Session.ALLOW_SWITCH);
+            else sendDirect(session, Session.NORMAL);
+          })
+          .setNegativeButton("取消", null).show();
+      return;
+    }
+    AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+        .setTitle(code == 6 ? "临时切网加速？" : session.accelerationError)
+        .setMessage(help)
+        .setNegativeButton("用蓝牙发送", (d, which) -> sendDirect(session, Session.NORMAL))
+        .setNeutralButton("取消", null);
+    if (direct) dialog.setPositiveButton("临时切网加速", (d, which) -> sendDirect(session, Session.ALLOW_SWITCH));
+    dialog.show();
   }
 
   private void sendDirect(Session expected, int choice) {
@@ -571,7 +620,10 @@ public class Main extends Activity {
       toast("无法读取所选内容，请重新选择");
       return;
     }
-    if (sharing) finish();
+    if (expected.extended && choice != Session.NORMAL) {
+      pendingAcceleration = expected;
+      draw();
+    } else if (sharing) finish();
     else if (!items.isEmpty()) recreate();
   }
 }

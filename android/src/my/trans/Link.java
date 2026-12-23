@@ -61,6 +61,11 @@ public class Link extends Service {
     return new Intent(context, Link.class).setAction(RESTORE).setIdentifier(current.id);
   }
 
+  boolean canOpenPeer() {
+    return prefs(this).getBoolean("fast", true)
+        && Main.peerPanel().resolveActivity(getPackageManager()) != null;
+  }
+
   Notification notification(String s, boolean text) {
     Notification.Builder b =
         new Notification.Builder(this, text ? "inbox" : "link")
@@ -74,8 +79,12 @@ public class Link extends Service {
             .setShowWhen(text)
             .setVisibility(Notification.VISIBILITY_PRIVATE);
     Session current = session;
+    if (!text && current != null && current.waitingForPanel && !current.sending) {
+      b.setContentIntent(PendingIntent.getActivity(this, 4, Main.peerPanel(),
+          PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
+    }
     if (!text && current != null && current.temporary)
-      b.addAction(new Notification.Action.Builder(null, "恢复原网络",
+      b.addAction(new Notification.Action.Builder(null, current.probing ? "取消" : "恢复原网络",
           PendingIntent.getService(this, 3, restoreIntent(this, current),
               PendingIntent.FLAG_IMMUTABLE)).build());
     else if (!text)
@@ -152,12 +161,14 @@ public class Link extends Service {
     Session current = initial;
     try {
       if (stopped || session != initial || initial.temporary) {
+        initial.queued = false;
         feedback("连接已变化，请重新发送");
         return;
       }
       ClipData files = intent.getClipData();
       int choice = files == null ? Session.NORMAL : intent.getIntExtra("direct", Session.NORMAL);
       Wire w = current.beginSend(choice);
+      if (w == null) return;
       long reused = 0;
       if (files != null) {
         for (int j = 0; j < files.getItemCount(); j++) {
@@ -176,6 +187,7 @@ public class Link extends Service {
             if (stopped || next == null || next == current || next.temporary
                 || !next.wire.deltaEnabled) throw error;
             w = next.beginSend(Session.NORMAL);
+            if (w == null) return;
             current = next;
             reused += send(w, uri, null);
           }
@@ -189,7 +201,6 @@ public class Link extends Service {
       else if (!current.cancelled)
         feedback(current.temporary ? "临时传输中断，请重新选择文件" : "发送失败，请重新发送");
     } finally {
-      initial.queued = false;
       current.refreshCapability();
     }
   }

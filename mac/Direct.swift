@@ -19,6 +19,8 @@ final class Direct {
   private var group: Group?
   private var restored: Bool?
   private var pendingChange = false
+  // Set only before recording a group or asking macOS to change association.
+  private(set) var networkChanged = false
 
   struct Group: Codable, Equatable {
     let device: String
@@ -63,7 +65,10 @@ final class Direct {
         String(cString: item.ifa_name) == device else { continue }
       var host = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
       if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count),
-        nil, 0, NI_NUMERICHOST) == 0 { return String(cString: host) }
+        nil, 0, NI_NUMERICHOST) == 0 {
+        let address = String(cString: host)
+        if Network.usable(address) { return address }
+      }
     }
     return nil
   }
@@ -75,8 +80,27 @@ final class Direct {
     let router: String?
     private var identifiable: Bool { ssid != nil || address != nil || router != nil }
 
+    static func usable(_ address: String) -> Bool {
+      !address.isEmpty && address != "0.0.0.0" && !address.hasPrefix("169.254.")
+    }
+
+    // CoreWLAN may retain the last scan channel after disassociating.
+    // Require positive link-down evidence before treating a radio as free.
+    static func classify(power: Bool, mode: CWInterfaceMode, active: Bool?, ssid: Data?,
+                         address: String?, router: String?) -> Network {
+      let ssid = ssid.flatMap { $0.isEmpty ? nil : $0 }
+      let address = address.flatMap { usable($0) ? $0 : nil }
+      let router = router.flatMap { $0.isEmpty || $0 == "0.0.0.0" ? nil : $0 }
+      let status: String
+      if !power { status = "off" }
+      else if mode != .none || active == true || ssid != nil || address != nil || router != nil {
+        status = "busy"
+      } else { status = active == false ? "idle" : "unknown" }
+      return Network(status: status, ssid: ssid, address: address, router: router)
+    }
+
     func canJoin(allowSwitch: Bool, station: Bool, group: String) -> Bool {
-      status == "idle" || (allowSwitch && status == "busy" && station
+      (status == "idle" && !station) || (allowSwitch && status == "busy" && station
         && ssid != Data(group.utf8) && identifiable)
     }
 
@@ -90,6 +114,30 @@ final class Direct {
       if let address, address != now.address { return false }
       return true
     }
+
+    // A failed association may leave the interface unassociated. Do not
+    // retry over a different network that auto-joined in the meantime.
+    func mayRetry(_ now: Network, station: Bool) -> Bool {
+      now.status == "idle" ? !station : (station && matches(now))
+    }
+
+    // The helper may return before the old address disappears. A visible
+    // target SSID or a new matching router can also confirm a late success.
+    // The authenticated transport is still required to identify the peer.
+    func ready(after old: Network, name: String, station: Bool, accepted: Bool,
+               ipv4Only: Bool, gateway: String?) -> Bool {
+      guard station, status == "busy" else { return false }
+      let changedRouter = router != nil && router == gateway && router != old.router
+      if let ssid {
+        guard ssid == Data(name.utf8) else { return false }
+      } else if !changedRouter {
+        guard accepted, !old.matches(self) else { return false }
+        if let address, address == old.address { return false }
+      }
+      if !ipv4Only { return true }
+      guard let address, Self.usable(address) else { return false }
+      return changedRouter || address != old.address
+    }
   }
 
   private static func state(_ wifi: CWInterface) -> Network {
@@ -101,7 +149,7 @@ final class Direct {
     }
     let active = entity(kSCEntNetLink)?[kSCPropNetLinkActive as String] as? Bool
     let ip = entity(kSCEntNetIPv4)
-    let address = (ip?[kSCPropNetIPv4Addresses as String] as? [String])?.first
+    let address = (ip?[kSCPropNetIPv4Addresses as String] as? [String])?.first(where: Network.usable)
       ?? wifi.interfaceName.flatMap(localAddress)
     let globalKey = SCDynamicStoreKeyCreateNetworkGlobalEntity(nil, kSCDynamicStoreDomainState,
       kSCEntNetIPv4)
@@ -109,24 +157,19 @@ final class Direct {
     let primary = global?[kSCDynamicStorePropNetPrimaryInterface as String] as? String
     let router = ip?[kSCPropNetIPv4Router as String] as? String
       ?? (primary == wifi.interfaceName ? global?[kSCPropNetIPv4Router as String] as? String : nil)
-    let ssid = wifi.ssidData().flatMap { $0.isEmpty ? nil : $0 }
-    let status: String
-    if !wifi.powerOn() { status = "off" }
-    else if active == true || wifi.interfaceMode() != .none || wifi.wlanChannel() != nil
-      || ssid != nil || address != nil || router != nil { status = "busy" }
-    else { status = active == false ? "idle" : "unknown" }
-    return Network(status: status, ssid: ssid, address: address, router: router)
+    return Network.classify(power: wifi.powerOn(), mode: wifi.interfaceMode(), active: active,
+                            ssid: wifi.ssidData(), address: address, router: router)
   }
 
   static func eligibility() -> String {
     guard let wifi = CWWiFiClient.shared().interface(), wifi.interfaceName != nil else { return "unknown" }
-    if !wifi.powerOn() { return "off" }
-    if wifi.interfaceMode() != .none || wifi.wlanChannel() != nil { return "busy" }
     return state(wifi).status
   }
 
   // Never put a passphrase in arguments, diagnostics, preferences or the marker.
-  private func command(_ args: [String], password: String? = nil) -> String? {
+  private func command(_ args: [String], password: String? = nil,
+                       until deadline: DispatchTime = .distantFuture) -> String? {
+    guard DispatchTime.now() < deadline else { return nil }
     let task = Process(), output = Pipe()
     task.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
     task.arguments = args
@@ -146,26 +189,37 @@ final class Direct {
       }
     } catch { return nil }
     defer { lock.withLock { if joining === task { joining = nil } } }
-    DispatchQueue.global().asyncAfter(deadline: .now() + (password == nil ? 2 : 6)) {
+    let end = min(deadline, .now() + (password == nil ? 2 : 5.5))
+    DispatchQueue.global().asyncAfter(deadline: end) {
       if task.isRunning { task.terminate() }
     }
     let data = output.fileHandleForReading.readDataToEndOfFile()
     task.waitUntilExit()
-    guard task.terminationStatus == 0 else { return nil }
-    return String(data: data, encoding: .utf8)
+    guard task.terminationReason == .exit, let reply = String(data: data, encoding: .utf8)
+      else { return nil }
+    if task.terminationStatus == 0 { return reply }
+    return password == nil ? nil : "error " + reply
   }
 
   // Listing failure must never be treated as evidence of a fresh name.
-  private func preferred(_ g: Group) -> Bool? {
-    guard let output = command(["-listpreferredwirelessnetworks", g.device]) else { return nil }
-    return g.preferred(in: output)
+  private func preferred(_ g: Group, until end: DispatchTime = .distantFuture) -> Bool? {
+    for attempt in 0...1 {
+      if attempt == 1 {
+        guard DispatchTime.now() + 0.2 < end else { return nil }
+        Thread.sleep(forTimeInterval: 0.15)
+      }
+      if let output = command(["-listpreferredwirelessnetworks", g.device], until: end),
+         let exists = g.preferred(in: output) { return exists }
+    }
+    return nil
   }
 
-  private func forget(_ g: Group) -> Bool {
-    guard Group.saved() == g, let exists = preferred(g) else { return false }
+  private func forget(_ g: Group, until end: DispatchTime = .distantFuture) -> Bool {
+    guard Group.saved() == g, let exists = preferred(g, until: end) else { return false }
     if exists {
-      _ = command(["-removepreferredwirelessnetwork", g.device, g.name])
-      guard preferred(g) == false else { return false }
+      guard Group.saved() == g else { return false }
+      _ = command(["-removepreferredwirelessnetwork", g.device, g.name], until: end)
+      guard preferred(g, until: end) == false else { return false }
     }
     guard Group.saved() == g else { return false }
     do { try FileManager.default.removeItem(at: Self.marker); return true }
@@ -179,56 +233,135 @@ final class Direct {
     }
   }
 
-  func join(name: String, password: String, allowSwitch: Bool, completion: @escaping (Bool) -> Void) {
+  func join(name: String, password: String, allowSwitch: Bool, ipv4Only: Bool = false,
+            gateway: String? = nil, completion: @escaping (String?) -> Void) {
+    let deadline = DispatchTime.now() + 13
     Self.queue.async {
-      let ok = self.associate(name: name, password: password, allowSwitch: allowSwitch)
-      DispatchQueue.main.async { completion(ok && !self.cancelled) }
+      let reason = self.associate(name: name, password: password, allowSwitch: allowSwitch,
+                                  ipv4Only: ipv4Only, gateway: gateway, until: deadline)
+      DispatchQueue.main.async { completion(self.cancelled ? "已取消临时连接" : reason) }
     }
   }
 
-  private func associate(name: String, password: String, allowSwitch: Bool) -> Bool {
-    guard !cancelled, Self.owner == nil, let wifi = CWWiFiClient.shared().interface(),
-      let device = wifi.interfaceName else { return false }
-    let g = Group(device: device, name: name)
-    guard g.valid, password.utf8.count == 32,
-      password.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return false }
-    let initial = Self.state(wifi)
-    guard initial.canJoin(allowSwitch: allowSwitch, station: wifi.interfaceMode() == .station,
-      group: name) else { return false }
-
-    // Warm the cache, but never associate to an anonymous scan result.
-    let scan = DispatchSemaphore(value: 0)
+  // Only warm the cache. Do not require an unredacted scan and never
+  // associate to an anonymous result. The exact name comes from Bluetooth.
+  private func scan(_ wifi: CWInterface, name: String, until end: DispatchTime) {
+    let finished = DispatchSemaphore(value: 0)
     DispatchQueue.global(qos: .userInitiated).async {
       _ = try? wifi.scanForNetworks(withSSID: Data(name.utf8))
-      scan.signal()
+      finished.signal()
     }
-    let deadline = DispatchTime.now() + 5
-    while scan.wait(timeout: .now() + 0.05) == .timedOut {
-      if cancelled || DispatchTime.now() >= deadline { return false }
+    while !cancelled && DispatchTime.now() < end {
+      if finished.wait(timeout: .now() + 0.05) == .success { break }
     }
-    guard !cancelled, preferred(g) == false, initial.matches(Self.state(wifi)) else { return false }
-    do { try g.record() } catch { return false }
+  }
+
+  enum JoinReply: String {
+    case accepted = "临时网络还未就绪"
+    case denied = "Mac 未获准更改 Wi-Fi"
+    case missing = "Mac 找不到手机临时网络"
+    case failed = "Mac 未能加入手机临时网络"
+    case interrupted = "Mac 加入临时网络超时或中断"
+
+    init(_ output: String?) {
+      guard let output else { self = .interrupted; return }
+      func has(_ words: [String]) -> Bool {
+        words.contains { output.localizedCaseInsensitiveContains($0) }
+      }
+      if has(["permission denied", "not authorized", "administrator privileges", "无权", "未授权"]) {
+        self = .denied
+      } else if has(["could not find", "not found", "找不到", "未找到"]) {
+        self = .missing
+      } else if has(["failed", "could not", "error", "unable to", "失败", "错误", "无法"]) {
+        self = .failed
+      } else { self = .accepted }
+    }
+  }
+
+  private func associate(name: String, password: String, allowSwitch: Bool,
+                         ipv4Only: Bool, gateway: String?, until end: DispatchTime) -> String? {
+    guard !cancelled, Self.owner == nil else { return "上次临时连接尚未结束" }
+    guard let wifi = CWWiFiClient.shared().interface(), let device = wifi.interfaceName
+      else { return "找不到 Mac 的 Wi-Fi 接口" }
+    let g = Group(device: device, name: name)
+    guard g.valid, password.utf8.count == 32,
+      password.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return "手机临时网络参数无效" }
+    // A previous cleanup can fail while the interface is resetting. Retry
+    // only the exact name recorded by this app before writing a new marker.
+    if let stale = Group.saved() {
+      guard stale != g, forget(stale, until: min(end, .now() + 3))
+        else { return "上次临时网络未清理，请稍后重试" }
+    }
+    var initial = Self.state(wifi)
+    // SystemConfiguration can lag CoreWLAN for a moment after disconnect.
+    let settleLink = min(end, .now() + 0.8)
+    while initial.status != "idle" && initial.status != "off" && wifi.interfaceMode() == .none
+      && !cancelled && DispatchTime.now() < settleLink {
+      Thread.sleep(forTimeInterval: 0.1)
+      initial = Self.state(wifi)
+    }
+    if initial.status == "off" { return "请开启 Mac 的 Wi-Fi" }
+    if !allowSwitch && initial.status == "busy" { networkChanged = true }
+    guard initial.canJoin(allowSwitch: allowSwitch, station: wifi.interfaceMode() == .station,
+      group: name) else { return allowSwitch ? "无法确认 Mac 当前网络" : "Mac 正在使用 Wi-Fi" }
+
+    scan(wifi, name: name, until: min(end, .now() + 3.5))
+    guard !cancelled, let known = preferred(g, until: end) else { return "无法读取 Mac 已保存的网络" }
+    guard !known else { return "临时网络与已保存网络重名" }
+    guard initial.matches(Self.state(wifi)) else {
+      networkChanged = true
+      return "Mac 的 Wi-Fi 已变化"
+    }
+    do { try g.record() } catch { return "无法记录临时网络，请检查 Mac 存储" }
     original = initial
     group = g
     Self.owner = self
+    var failure = "Mac 加入临时网络超时"
+    var accepted = false
     for attempt in 0...1 {
-      if attempt == 1 { Thread.sleep(forTimeInterval: 0.25) }
-      guard !cancelled, initial.matches(Self.state(wifi)),
-        initial.status == "idle" || wifi.interfaceMode() == .station else { return false }
-      pendingChange = true
-      guard let reply = command(["-setairportnetwork", device, name, "-"], password: password)
-      else { return false }
-      pendingChange = false
-      // networksetup sometimes exits successfully even when the network was not found.
-      if !["could not", "not found", "failed", "error"].contains(where: {
-        reply.localizedCaseInsensitiveContains($0)
-      }) {
-        if let current = wifi.ssidData(), !current.isEmpty { return current == Data(name.utf8) }
-        // With redacted SSIDs only the authenticated transport can confirm the peer.
-        return true
+      if attempt == 1 {
+        guard !cancelled, DispatchTime.now() + 1 < end else { return failure }
+        scan(wifi, name: name, until: min(end, .now() + 1.5))
       }
+      guard !cancelled, DispatchTime.now() < end else { return failure }
+      let current = Self.state(wifi)
+      let station = wifi.interfaceMode() == .station
+      if attempt == 0 {
+        guard initial.matches(current),
+          current.canJoin(allowSwitch: allowSwitch, station: station, group: name)
+          else { return "Mac 的 Wi-Fi 已变化" }
+      } else {
+        if current.ready(after: initial, name: name, station: station, accepted: accepted,
+                         ipv4Only: ipv4Only, gateway: gateway) { return nil }
+        guard initial.mayRetry(current, station: station) else { return failure }
+      }
+      let result = JoinReply(command(["-setairportnetwork", device, name, "-"],
+                                     password: password, until: end))
+      pendingChange = result == .interrupted
+      if result == .denied { return result.rawValue }
+      accepted = result == .accepted
+      failure = result == .accepted && ipv4Only ? "Mac 未取得临时网络地址" : result.rawValue
+      let settle = min(end, .now() + (result == .accepted ? (ipv4Only ? 4.0 : 2.0) : 0.7))
+      repeat {
+        guard !cancelled else { return "已取消临时连接" }
+        let state = Self.state(wifi)
+        let associated = wifi.interfaceMode() == .station
+        if state.ready(after: initial, name: name, station: associated,
+                       accepted: accepted, ipv4Only: ipv4Only, gateway: gateway) {
+          pendingChange = false
+          return nil
+        }
+        // A slow DHCP lease is not a failed association. Keep the remaining
+        // budget for it instead of issuing another join on the new link.
+        if DispatchTime.now() >= settle {
+          let waitingForIP = ipv4Only && state.ready(after: initial, name: name, station: associated,
+            accepted: accepted, ipv4Only: false, gateway: gateway)
+          if !waitingForIP && !(attempt == 1 && accepted) { break }
+        }
+        Thread.sleep(forTimeInterval: 0.1)
+      } while DispatchTime.now() < end
     }
-    return false
+    return failure
   }
 
   func restore(_ completion: @escaping (Bool) -> Void) {

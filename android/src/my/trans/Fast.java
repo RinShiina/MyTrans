@@ -7,6 +7,7 @@ import java.net.*;
 import java.security.SecureRandom;
 
 final class Fast implements Closeable {
+  private static final String PEER_INTERFACE = "mosey0";
   final byte[] key = new byte[32];
   ServerSocket listener;
   volatile Socket socket;
@@ -27,6 +28,12 @@ final class Fast implements Closeable {
     return null;
   }
 
+  static boolean peerReady() { return localV6(PEER_INTERFACE) != null; }
+
+  byte[] offerPeer() {
+    return offer(localV6(PEER_INTERFACE));
+  }
+
   byte[] offerV6(Context ctx) {
     try {
       ConnectivityManager cm = ctx.getSystemService(ConnectivityManager.class);
@@ -35,7 +42,8 @@ final class Fast implements Closeable {
         if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
             || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue;
         LinkProperties p = cm.getLinkProperties(n);
-        InetAddress ip = p == null ? null : localV6(p.getInterfaceName());
+        if (p == null || PEER_INTERFACE.equals(p.getInterfaceName())) continue;
+        InetAddress ip = localV6(p.getInterfaceName());
         if (ip != null) return offer(ip);
       }
     } catch (RuntimeException ignored) {

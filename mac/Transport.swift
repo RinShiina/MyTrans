@@ -3,6 +3,13 @@ import CryptoKit
 import Foundation
 import IOBluetooth
 import Network
+import OSLog
+
+private let wirelessLogger = Logger(subsystem: "local.mytrans.desktop", category: "Wireless")
+// Callers supply fixed event names only. Never include addresses or offer data.
+func radioLog(_ message: String) {
+  wirelessLogger.notice("\(message, privacy: .public)")
+}
 
 extension FixedWidthInteger {
   var bytes: Data { withUnsafeBytes(of: bigEndian) { Data($0) } }
@@ -137,7 +144,14 @@ final class Fast {
 // Versioned HELLO. Each field is a length-prefixed v1 endpoint or [1] for absent.
 struct Routes {
   let flags: UInt8
-  let usb, ipv4, ipv6: Data
+  let usb, ipv4, ipv6, peer: Data
+  var extended: Bool { flags & 4 != 0 }
+
+  static func request(idleWiFi: Bool) -> UInt8 {
+    // 0x20 requests versioned routes, 0x80 permits a fourth endpoint.
+    0x20 | 0x80 | (idleWiFi ? 0x10 : 0)
+  }
+
   init?(_ packet: Data) {
     var bytes = packet[...]
     guard bytes.popFirst() == 1, bytes.popFirst() == 2, let flags = bytes.popFirst() else { return nil }
@@ -149,10 +163,12 @@ struct Routes {
       return Data(bytes.prefix(Int(n)))
     }
     guard let usb = field(39), let v4 = field(39), let v6 = field(51),
+      let peer = flags & 4 != 0 ? field(51) : Data([1]),
       bytes.isEmpty, usb.count == 1 || Array(usb[1...4]) == [127,0,0,1] else { return nil }
     self.usb = usb
     ipv4 = v4
     ipv6 = v6
+    self.peer = peer
   }
 }
 
@@ -177,6 +193,13 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
   var idleWiFi = false
   private(set) var largeEnabled = false
   private(set) var directEnabled = false
+  private(set) var extended = false
+  private(set) var panelSupported = false
+  func updateCapabilities(_ routes: Routes) {
+    directEnabled = routes.flags & 2 != 0
+    panelSupported = routes.extended && routes.flags & 8 != 0
+  }
+  private(set) var peerActive = false
   private var candidates = [UInt8: Fast]()
   private var attempt = 0
   private var gotOffer = false
@@ -198,7 +221,8 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
       return end("等待手机上线")
     }
     later(15) { [weak self] in
-      if let self, self.stage != .online { self.end("未连上，请检查手机端") }
+      guard let self, self.stage != .negotiate, self.stage != .online else { return }
+      self.end("未连上，请检查手机端")
     }
   }
   @objc func connectionComplete(_ device: IOBluetoothDevice, status: IOReturn) {
@@ -248,9 +272,16 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
     guard stage == .dial else { return }
     if error != 0 { return end("蓝牙连接失败") }
     stage = .negotiate
+    // SDP can consume ten seconds by itself. Give the route probes a
+    // separate budget below the phone's 18 s negotiation timeout.
+    later(15) { [weak self] in
+      guard let self, self.stage == .negotiate else { return }
+      radioLog("hello.timeout")
+      self.end("协商连接超时")
+    }
     let mode: UInt8 = usb ? 2 : (allowFast ? 1 : 0)
     var capabilities: UInt8 = requestDelta ? 0x40 : 0
-    if requestRoutes { capabilities |= idleWiFi ? 0x30 : 0x20 }
+    if requestRoutes { capabilities |= Routes.request(idleWiFi: idleWiFi) }
     bluetooth(0, Data([1, mode | capabilities]), {})
   }
   func rfcommChannelClosed(_ ch: IOBluetoothRFCOMMChannel!) { end("蓝牙已断开") }
@@ -280,13 +311,15 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
       guard let routes = Routes(message) else { return end("无效的连接参数") }
       deltaEnabled = requestDelta && routes.flags & 1 != 0
       largeEnabled = deltaEnabled
-      directEnabled = routes.flags & 2 != 0
+      extended = routes.extended
+      updateCapabilities(routes)
+      radioLog(routes.peer.count == 51 ? "hello.peer.offered" : "hello.peer.absent")
       if usb && routes.usb.count == 39 {
         connectUSB(routes.usb) { [weak self] link in
           guard let self else { return }
-          if let link { self.select(link, route: 1) } else { self.connectLAN(routes) }
+          if let link { self.select(link, route: 1) } else { self.connectWireless(routes) }
         }
-      } else { connectLAN(routes) }
+      } else { connectWireless(routes) }
       return
     }
     // v0.1 and the previous single-endpoint handshake.
@@ -329,15 +362,48 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
     }
   }
 
-  private func connectLAN(_ routes: Routes) {
+  private func connectWireless(_ routes: Routes) {
     usb = false
     guard allowFast else { select(nil, route: 0); return }
+    wireless(routes) { [weak self] route, winner in self?.select(winner, route: route) }
+  }
+
+  func wireless(_ routes: Routes, completion: @escaping (UInt8, Fast?) -> Void) {
+    guard stage == .negotiate || stage == .online, fast == nil, candidates.isEmpty
+      else { completion(0, nil); return }
     var available = [UInt8: Fast]()
     available[2] = Fast(routes.ipv4)
-    if let name = CWWiFiClient.shared().interface()?.interfaceName {
+    if routes.ipv6.count == 51, let name = CWWiFiClient.shared().interface()?.interfaceName {
       available[3] = Fast(routes.ipv6, linkLocalInterface: name)
     }
-    race(available, timeout: 1.8) { [weak self] route, winner in self?.select(winner, route: route) }
+    race(available, timeout: 1.8) { [weak self] route, winner in
+      guard let self else { winner?.close(); return }
+      if let winner {
+        radioLog(route == 2 ? "wireless.ipv4.ready" : "wireless.ipv6.ready")
+        completion(route, winner)
+        return
+      }
+      guard routes.peer.count == 51,
+        let peer = Fast(routes.peer, linkLocalInterface: "awdl0", peerToPeer: true) else {
+        radioLog(routes.peer.count == 51 ? "wireless.peer.unavailable" : "wireless.peer.absent")
+        completion(0, nil)
+        return
+      }
+      // Samsung publishes the link-local address before discovery has settled.
+      // Start the one-shot authenticated socket only after that window.
+      let generation = self.attempt
+      later(2) { [weak self] in
+        guard let self, self.stage != .closed, self.attempt == generation else {
+          peer.close()
+          return
+        }
+        radioLog("wireless.peer.probe")
+        self.race([4: peer], timeout: 4) { route, winner in
+          radioLog(winner == nil ? "wireless.peer.failed" : "wireless.peer.ready")
+          completion(route, winner)
+        }
+      }
+    }
   }
 
   // All callbacks run on the main queue. A timeout from an earlier phase
@@ -371,17 +437,23 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
     later(timeout) { finish(0) }
   }
 
-  func use(_ link: Fast) {
+  func use(_ link: Fast, peer: Bool = false) {
     fast = link
+    peerActive = peer
     link.onFrame = onFrame
     link.failed = { [weak self] in self?.end("加速连接中断") }
   }
 
   private func select(_ winner: Fast?, route: UInt8) {
     guard stage == .negotiate else { winner?.close(); return }
-    if let winner { use(winner) } else { clearPort() }
+    if let winner { use(winner, peer: route == 4) } else { clearPort() }
     stage = .online
     let mode: TransferMode = winner == nil ? .bluetooth : (usb ? .usb : .wireless)
+    switch mode {
+    case .bluetooth: radioLog("hello.selected.bluetooth")
+    case .usb: radioLog("hello.selected.usb")
+    case .wireless: radioLog(peerActive ? "hello.selected.peer" : "hello.selected.lan")
+    }
     bluetooth(0, Data([1, winner == nil ? 0 : route])) { [weak self] in
       guard let self, self.stage == .online else { return }
       self.onReady?(mode)
@@ -438,6 +510,7 @@ final class Transport: NSObject, IOBluetoothRFCOMMChannelDelegate {
     for link in candidates.values { link.close() }
     candidates.removeAll()
     fast?.close()
+    peerActive = false
     clearPort()
     channel?.setDelegate(nil)
     channel?.close()

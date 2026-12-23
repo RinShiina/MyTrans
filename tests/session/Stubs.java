@@ -7,14 +7,20 @@ import java.util.function.BooleanSupplier;
 class Link {
   enum Mode { USB, WIRELESS, OFFLINE, BLUETOOTH }
   final Link main = this;
-  boolean stopped;
+  boolean stopped, supportPanel;
+  boolean canOpenPeer() { return supportPanel; }
+  static boolean wifi = true;
+  Runnable timer;
+  long delay;
+  String shown;
+  int feedbacks;
   static Link prefs(Link link) { return link; }
-  boolean getBoolean(String key, boolean fallback) { return fallback; }
-  void postDelayed(Runnable action, long delay) {}
-  void removeCallbacks(Runnable action) {}
+  boolean getBoolean(String key, boolean fallback) { return wifi; }
+  void postDelayed(Runnable action, long delay) { timer = action; this.delay = delay; }
+  void removeCallbacks(Runnable action) { if (action == timer) timer = null; }
   void connected(Session session) {}
-  void show(String message) {}
-  void feedback(String message) {}
+  void show(String message) { shown = message; }
+  void feedback(String message) { shown = message; feedbacks++; }
 }
 
 class Fast {
@@ -23,17 +29,21 @@ class Fast {
   final Wire stream = new Wire(null, output);
   byte[] offer(Link link, boolean usb) { ready = true; return new byte[39]; }
   byte[] offerV6(Link link) { ready = true; return new byte[51]; }
+  static boolean peerReady() { return true; }
+  byte[] offerPeer() { ready = true; return new byte[51]; }
   void close() { ready = false; }
 }
 
 class DirectGroup {
   static Fast selected;
   static boolean enabled = true;
-  static boolean available(Link link) { return enabled; }
+  static boolean available(Link link) { return enabled && Link.wifi; }
+  static boolean permitted(Link link) { return enabled; }
+  static int failureCode(Exception e) { return 4; }
   DirectGroup(Link link) {}
   byte[] create(Link link, BooleanSupplier cancelled) throws IOException {
     if (cancelled.getAsBoolean()) throw new IOException();
-    return new byte[] {1};
+    return new byte[] {'{', '}'};
   }
   Fast choose(int route) { return selected = new Fast(); }
   void close() {}

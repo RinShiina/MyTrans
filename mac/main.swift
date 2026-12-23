@@ -11,6 +11,7 @@ struct Panel: View {
     case .bluetooth:
       return "无需联网。大文件可临时直连，切换已连接的 Wi-Fi 前会先询问。"
     case .wireless:
+      if m.link?.peerActive == true { return "正在通过 AWDL 加速，请保持手机快速分享面板打开。" }
       return m.temporary == nil ? "通过现有 Wi-Fi 传输，请保持蓝牙开启。" : "正与手机临时直连。恢复网络会停止本次传输。"
     case .usb:
       return "文件走数据线，无需 Wi-Fi。适合大文件，请保持插线并开启蓝牙。"
@@ -25,7 +26,7 @@ struct Panel: View {
       if active { m.stopTemporary() }
       else { m.startTemporary(m.selection, allowSwitch: true) }
     } label: {
-      Text(active ? "停止传输并恢复网络" : "临时切网加速").frame(maxWidth: .infinity)
+      Text(active ? (m.temporary?.phase == .checking ? "取消" : "停止传输并恢复网络") : "临时切网加速").frame(maxWidth: .infinity)
     }.buttonStyle(.borderedProminent).controlSize(.large)
   }
 
@@ -115,6 +116,11 @@ struct Panel: View {
             Button { m.selection = []; m.state = "已取消" } label: {
               Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
             }.buttonStyle(.plain).help("取消发送")
+          }
+          if m.mode == .bluetooth && m.link?.panelSupported == true && Direct.eligibility() == "busy" {
+            Button("保留 Mac 网络（快速分享）") {
+              m.startTemporary(m.selection, allowSwitch: false, keepWiFi: true)
+            }.controlSize(.large).help("需点手机通知打开快速分享，手机 Wi-Fi 可能暂时断开")
           }
           if m.canAccelerate {
             Text("临时加速会让 Mac 离开当前 Wi-Fi。传完自动尝试恢复，也可随时停止。")

@@ -20,7 +20,12 @@ final class Fast {
   var tx: UInt64 = 0, rx: UInt64 = 0
   var failed: (() -> Void)?
   var onFrame: ((UInt8, Data) -> Void)?
-  init?(_ offer: Data, localPort: UInt16? = nil, linkLocalInterface: String? = nil) {
+  init(connection: NWConnection, key: SymmetricKey) {
+    conn = connection
+    self.key = key
+  }
+  init?(_ offer: Data, localPort: UInt16? = nil, linkLocalInterface: String? = nil,
+        peerToPeer: Bool = false) {
     guard offer.first == 1 else { return nil }
     let a = [UInt8](offer)
     let host: NWEndpoint.Host
@@ -52,6 +57,7 @@ final class Fast {
     if linkLocalInterface == nil {
       params.requiredInterfaceType = localPort == nil ? .wifi : .loopback
     }
+    params.includePeerToPeer = peerToPeer
     params.preferNoProxies = true
     conn = NWConnection(
       host: host, port: port,

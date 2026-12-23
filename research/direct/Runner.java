@@ -71,9 +71,17 @@ public class Runner extends Instrumentation {
           control.frame(Wire.HELLO, new byte[] {1});
           expect(control, Wire.HELLO, 1, 0);
           byte[] request = control.read();
-          if (request.length > 8 || (control.type != 12 && request.length != 0))
+          if (control.type == 18) {
+            stage = "reverse Wi-Fi";
+            try (Fast link = new Fast()) {
+              Reverse.connect(getTargetContext(), request, link);
+              serve(control, link);
+            }
+            report.putBoolean("removed", true);
+            code = 0;
+          } else if (request.length > 8 || (control.type != 12 && request.length != 0)) {
             throw new IOException();
-          if (control.type == 16) {
+          } else if (control.type == 16) {
             stage = "keep network";
             try (Fast v4 = new Fast(); Fast v6 = new Fast()) {
               byte[] a = v4.offer(getTargetContext(), false);
@@ -84,6 +92,15 @@ public class Runner extends Instrumentation {
               System.arraycopy(b, 0, both, 1 + a.length, b.length);
               control.frame(16, both);
               serve(control, v4, v6);
+            }
+            report.putBoolean("removed", true);
+            code = 0;
+          } else if (control.type == 19) {
+            stage = "peer interface";
+            try (Fast link = new Fast()) {
+              byte[] offer = peerOffer(link, args.getString("peerInterface"));
+              control.frame(14, offer);
+              serve(control, link);
             }
             report.putBoolean("removed", true);
             code = 0;
@@ -163,6 +180,27 @@ public class Runner extends Instrumentation {
       } catch (SocketException | RuntimeException ignored) {
       }
     }
+    return new byte[] {1};
+  }
+
+  // Observe an existing link only. Do not enable radios or launch a system share.
+  byte[] peerOffer(Fast link, String name) throws Exception {
+    if (name == null || !name.matches("[a-zA-Z][a-zA-Z0-9_]{0,14}")) throw new IOException();
+    String status = "not visible";
+    for (int i = 0; i < 120; i++) {
+      NetworkInterface nic = NetworkInterface.getByName(name);
+      if (nic != null) {
+        status = "no link-local IPv6";
+        for (InetAddress address : Collections.list(nic.getInetAddresses())) {
+          if (!(address instanceof Inet6Address) || !address.isLinkLocalAddress()) continue;
+          byte[] offer = link.offer(address);
+          report.putString("peer", offer.length == 51 ? "listening" : "bind failed");
+          return offer;
+        }
+      }
+      Thread.sleep(100);
+    }
+    report.putString("peer", status);
     return new byte[] {1};
   }
 

@@ -21,8 +21,9 @@ def path():
 
 
 def main():
-    if sys.argv[1:] not in (["--join"], ["--safe"]):
-        sys.exit("Use --safe to keep Wi-Fi, or --join to allow a temporary change.")
+    modes = ("--scan", "--interfaces", "--join", "--lan", "--lan6", "--safe", "--reverse", "--peer")
+    if len(sys.argv) != 2 or sys.argv[1] not in modes:
+        sys.exit("Choose one of " + ", ".join(modes))
     original = path()
     if not original or not original[2]:
         sys.exit("No default IPv4 path for comparison.")
@@ -45,7 +46,7 @@ def main():
         print(f"Original interface, gateway, IPv4 restored after {back-left:.2f}s")
     elif not left:
         print("No change in default IPv4 path observed")
-    if left and sys.argv[1] == "--safe":
+    if left and sys.argv[1] != "--join":
         sys.exit("Default IPv4 path changed during the no-switch test.")
     if path() != original:
         sys.exit("Check your network. Original IPv4 path not observed.")

@@ -15,7 +15,8 @@ if args.contains("--identity") {
 let app = NSApplication.shared
 app.setActivationPolicy(.prohibited)
 let join = args.contains("--join")
-let lan6 = args.contains("--lan6")
+let peerMode = args.contains("--peer")
+let lan6 = args.contains("--lan6") || peerMode
 let safe = args.contains("--safe")
 let existing = args.contains("--lan") || lan6 || safe
 let window = Int(ProcessInfo.processInfo.environment["WINDOW"] ?? "4") ?? 4
@@ -44,6 +45,7 @@ struct Credentials: Decodable {
   let freq: Int
 }
 let bt = Transport(phone, fast: false)
+var reverse: Reverse?
 var fast: Fast?
 var linkLocal: Fast?
 var selected = false
@@ -82,6 +84,7 @@ func stop(_ message: String, ok: Bool = false) {
   guard !done else { return }
   done = true
   log(message)
+  reverse?.close()
   fast?.close()
   linkLocal?.close()
   let quit = { () -> Void in
@@ -181,6 +184,7 @@ func transfer(_ link: Fast, secondary: Bool = false) {
     later(2.5) { if !selected { stop("Handshake timed out") } }
   }
   link.failed = {
+    guard !done else { return }
     log("Channel failed before selection: \(!selected), scoped: \(secondary)")
     if phase != .hello || (!safe && !secondary && linkLocal == nil) { stop("Wi-Fi channel closed") }
   }
@@ -245,6 +249,28 @@ func transfer(_ link: Fast, secondary: Bool = false) {
   }
 }
 
+// A BSD interface name alone does not establish that it can act as a station.
+// Probe only the fresh group. The regular Wi-Fi scan serves as a control.
+@Sendable func checkInterfaces(_ group: Credentials) {
+  let client = CWWiFiClient.shared()
+  let listed = client.interfaceNames() ?? []
+  log("CoreWLAN interfaces: " + listed.joined(separator: ", "))
+  let names = Set(listed + ["ap1", "awdl0", "llw0", "nan0"])
+  for name in names.sorted() where name != wifi.interfaceName && if_nametoindex(name) != 0 {
+    guard let other = client.interface(withName: name), other.interfaceName == name else {
+      log("\(name): no matching CoreWLAN interface"); continue
+    }
+    let channels = other.supportedWLANChannels()?.count ?? 0
+    do {
+      let target = Data(group.ssid.utf8)
+      let results = try other.scanForNetworks(withSSID: target)
+      log("\(name): channels=\(channels), results=\(results.count), exact=\(results.filter { $0.ssidData == target }.count)")
+    } catch {
+      log("\(name): channels=\(channels), scan error=\((error as NSError).code)")
+    }
+  }
+}
+
 func scan(_ group: Credentials) {
   do {
     let t = now()
@@ -274,6 +300,7 @@ func scan(_ group: Credentials) {
       log(String(format: "Found group in %.2fs, RSSI %d dBm ", now() - t, network.rssiValue)
         + radio(network.wlanChannel))
     }
+    if args.contains("--interfaces") { checkInterfaces(group) }
     if !join {
       let found = match != nil
       DispatchQueue.main.async { stop(found ? "Scan only, no association" : "Group not found", ok: found) }
@@ -332,7 +359,22 @@ func scan(_ group: Credentials) {
 bt.onState = log
 bt.onReady = { _ in
   log("Paired RFCOMM ready")
-  if existing {
+  if args.contains("--reverse") {
+    guard let name = wifi.interfaceName, let server = Reverse(interface: name) else {
+      stop("No private Wi-Fi listener"); return
+    }
+    reverse = server
+    server.start(offer: { offer in
+      log("Listening on existing Wi-Fi")
+      bt.send(18, offer)
+    }, accepted: { link in
+      fast = link
+      log("Phone connected, verifying HELLO")
+      transfer(link)
+    }, failed: { stop("Reverse listener failed or expired") })
+  } else if peerMode {
+    bt.send(19, Data())
+  } else if existing {
     bt.send(safe ? 16 : (lan6 ? 14 : 13), Data())
   } else {
     // Non-DFS 5 GHz primary channels where this Mac supports 80 MHz.
@@ -367,12 +409,20 @@ bt.onFrame = { type, data in
     return
   }
   if existing, type == (lan6 ? 14 : 13), fast == nil {
-    guard let link = Fast(data, linkLocalInterface: lan6 ? wifi.interfaceName : nil) else {
-      stop("Existing Wi-Fi address unavailable"); return
+    let name = peerMode ? ProcessInfo.processInfo.environment["MAC_IF"] ?? "awdl0" : wifi.interfaceName
+    guard let link = Fast(data, linkLocalInterface: lan6 ? name : nil, peerToPeer: peerMode) else {
+      stop("No usable address for the requested interface"); return
     }
     fast = link
-    log("Testing existing Wi-Fi without association")
-    transfer(link)
+    if peerMode {
+      let delay = Double(ProcessInfo.processInfo.environment["PEER_DELAY"] ?? "2")
+      guard let delay, (0...10).contains(delay) else { stop("Invalid peer delay"); return }
+      log("Peer listener ready, allowing \(delay)s for discovery")
+      later(delay) { if !done { transfer(link) } }
+    } else {
+      log("Testing existing Wi-Fi without association")
+      transfer(link)
+    }
     return
   }
   guard !existing, type == 10, fast == nil, let g = try? JSONDecoder().decode(Credentials.self, from: data),

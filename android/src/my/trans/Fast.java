@@ -1,0 +1,84 @@
+package my.trans;
+
+import android.content.Context;
+import android.net.*;
+import java.io.*;
+import java.net.*;
+import java.security.SecureRandom;
+
+final class Fast implements Closeable {
+  final byte[] key = new byte[32];
+  ServerSocket listener;
+  volatile Socket socket;
+  volatile boolean ready;
+
+  InetAddress wifi(Context ctx) {
+    ConnectivityManager cm = ctx.getSystemService(ConnectivityManager.class);
+    for (Network network : cm.getAllNetworks()) {
+      NetworkCapabilities cap = cm.getNetworkCapabilities(network);
+      if (cap == null || !cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue;
+      LinkProperties props = cm.getLinkProperties(network);
+      if (props == null) continue;
+      for (LinkAddress a : props.getLinkAddresses()) {
+        InetAddress ip = a.getAddress();
+        if (ip instanceof Inet4Address && ip.isSiteLocalAddress()) return ip;
+      }
+    }
+    return null;
+  }
+
+  byte[] offer(Context ctx, boolean usb) {
+    try {
+      InetAddress ip = usb ? InetAddress.getByName("127.0.0.1") : wifi(ctx);
+      if (ip == null) return new byte[] {1};
+      listener = new ServerSocket(0, 1, ip);
+      new SecureRandom().nextBytes(key);
+      ByteArrayOutputStream info = new ByteArrayOutputStream();
+      info.write(1);
+      info.write(ip.getAddress());
+      new DataOutputStream(info).writeShort(listener.getLocalPort());
+      info.write(key);
+      new Thread(this::accept, "Fast link").start();
+      return info.toByteArray();
+    } catch (Exception ignored) {
+      close();
+    }
+    return new byte[] {1};
+  }
+
+  void accept() {
+    try {
+      Socket s = listener.accept();
+      socket = s;
+      s.setTcpNoDelay(true);
+      s.setSoTimeout(4500);
+      Wire w = new Wire(s.getInputStream(), s.getOutputStream(), key);
+      byte[] b = w.read();
+      if (w.type != Wire.HELLO || b.length != 1 || b[0] != 1) throw new IOException();
+      s.setSoTimeout(0);
+      stream = w;
+      ready = true;
+      w.frame(Wire.HELLO, b);
+    } catch (Exception e) {
+      close();
+    } finally {
+      try {
+        listener.close();
+      } catch (Exception ignored) {
+      }
+    }
+  }
+
+  Wire stream;
+
+  public void close() {
+    try {
+      if (listener != null) listener.close();
+    } catch (IOException ignored) {
+    }
+    try {
+      if (socket != null) socket.close();
+    } catch (IOException ignored) {
+    }
+  }
+}

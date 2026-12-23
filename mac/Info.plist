@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.mytrans.desktop</string>
+<key>CFBundleName</key><string>MyTrans</string>
+<key>CFBundleExecutable</key><string>MyTrans</string>
+<key>CFBundleIconFile</key><string>MyTrans</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>0.1</string>
+<key>LSUIElement</key><true/>
+<key>NSBluetoothAlwaysUsageDescription</key><string>连接你指定的已配对设备，直接收发文件和文字。</string>
+<key>NSBluetoothPeripheralUsageDescription</key><string>通过蓝牙收发文件和文字。</string>
+<key>NSLocalNetworkUsageDescription</key><string>尝试通过加密的局域网连接加快传输。关闭权限仍可使用蓝牙。</string>
+<key>NSServices</key><array><dict>
+<key>NSMenuItem</key><dict><key>default</key><string>用 MyTrans 发送</string></dict>
+<key>NSMessage</key><string>sendSelection</string>
+<key>NSPortName</key><string>MyTrans</string>
+<key>NSSendTypes</key><array><string>public.utf8-plain-text</string><string>public.file-url</string><string>public.png</string><string>public.tiff</string></array>
+<key>NSSendFileTypes</key><array><string>public.data</string></array>
+</dict></array>
+</dict></plist>

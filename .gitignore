@@ -1,0 +1,14 @@
+.build/
+dist/
+.DS_Store
+*.keystore
+*.p12
+*.apk*
+*.app/
+*.bin
+*.log
+*.pem
+*.jks
+.env*
+__pycache__/
+local.properties

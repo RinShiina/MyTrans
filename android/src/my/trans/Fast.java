@@ -30,7 +30,15 @@ final class Fast implements Closeable {
   byte[] offer(Context ctx, boolean usb) {
     try {
       InetAddress ip = usb ? InetAddress.getByName("127.0.0.1") : wifi(ctx);
-      if (ip == null) return new byte[] {1};
+      return offer(ip);
+    } catch (IOException | RuntimeException ignored) {
+      return new byte[] {1};
+    }
+  }
+
+  byte[] offer(InetAddress ip) {
+    if (!(ip instanceof Inet4Address)) return new byte[] {1};
+    try {
       listener = new ServerSocket(0, 1, ip);
       new SecureRandom().nextBytes(key);
       ByteArrayOutputStream info = new ByteArrayOutputStream();

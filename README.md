@@ -1,10 +1,12 @@
 # MyTrans
 
-当前是开发分支。查看[与 v0.1 的差异及实测](research/development.md)，或切换到[已发布的 v0.1](https://github.com/RinShiina/MyTrans/tree/v0.1)。
+[下载 v0.2](https://github.com/RinShiina/MyTrans/releases/tag/v0.2) · [与 v0.1 的差异及实测](research/development.md)
 
 在 Mac 菜单栏和 Android 分享面板之间收发文件、图片和文字。两台设备先用系统蓝牙配对，以后打开应用即可重连。无需账户、云端服务或共同的 Wi-Fi。
 
 ## 使用
+
+发布页提供 Android APK 和 Apple Silicon Mac 无线版。Mac 无线版支持蓝牙、现网 Wi-Fi 和临时直连，采用本机临时签名，未经 Apple 公证。需要 USB 加速时，按下方[从源码构建](#从源码构建)生成包含 adb 的 Mac 版。
 
 1. 在系统蓝牙设置中配对 Mac 和手机。安装两端应用，允许蓝牙或附近设备权限。手机允许通知后，可以点通知复制收到的文字。
 2. 在手机 MyTrans 中点「选择电脑」，在 Mac 菜单栏点蓝底双箭头并选择手机。每端只记住当前目标，换机时重新选择。

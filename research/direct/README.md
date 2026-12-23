@@ -18,7 +18,21 @@
 
 目前只验证了这对设备、现有系统可见性设置和短时传输。早期在接口刚出现时立即连接失败过，也有蓝牙服务发现或监听超时。实验没有证明首次使用、长时间传输、锁屏后或关闭面板后仍可用。不能依赖系统长期提供相同的接口名称和生命周期，日常版未开启这条路径。
 
-### 对照
+### 分享面板与手机 Wi-Fi 的对照
+
+下面均为同一对设备的独立实验，每项各一次。Mac 默认 IPv4 路径保持不变。手机用 Android 网络回调记录原 Wi-Fi 的存续，另用 USB 调试观察接口及重连。不记录地址或网络名称。
+
+| 实验 | 对等接口和传输结果 | 手机原 Wi-Fi |
+|---|---|---|
+| 只开启蓝牙协商，不打开分享面板 | 12 秒内未发现对等接口 | 保持 |
+| 不打开面板，使用 [Android Wi-Fi Aware](https://developer.android.com/develop/connectivity/wifi/wifi-aware) | 成功发布服务，出现 Aware 接口，12 秒内未发现目标对等接口 | 保持 |
+| 先请求保留上网 Wi-Fi，再打开分享面板 | 建连 4.23 秒，双向校验通过，Mac 发 28.68 MiB/s，手机发 30.02 MiB/s | 断开，退出面板后约 12.5 秒重新观测到原网络 |
+| 手机开始监听后将面板退到后台 | 约 0.94 秒后对等接口的本地 IPv6 消失，握手超时 | 断开后自动重连 |
+| 加密握手后将面板退到后台 | 约 1.03 秒后同一地址消失，传输中断 | 断开后自动重连 |
+
+这些实验没有找到能独立建立并维持这条链路的公开接口。此机的系统分享服务要求签名权限。Wi-Fi Aware 使用不同的发现机制。Android 的网络请求也无法强制系统保留这条 5 GHz 连接。[三星对 S26 的说明](https://www.samsung.com/pk/support/mobile-devices/wi-fi-connection-is-disconnected-or-drops-when-enabled-share-with-apple-devices-option-while-using-quick-share/)提到搜索 Apple 设备可能断开 5 GHz 或 6 GHz Wi-Fi。本次现场没有可用的已保存 2.4 GHz 网络，尚未验证该频段能否共存。
+
+### 其他对照
 
 - Mac 的 CoreWLAN 仅列出一个普通 Wi-Fi 接口。主接口确认找到 2.4 GHz、5 GHz 临时组后，其他被测接口仍无可用扫描结果。同频 5300 MHz 的建组请求被手机系统拒绝。这些结果只限于本次环境。
 - 现网路径上，手机主动向 Mac 的私有 IPv4 地址发起 TCP 连接，三次都超时。不同子网、网络隔离和路由策略均可能影响结果。
@@ -85,11 +99,13 @@ adb=.build/adb/platform-tools/adb
 PHONE_IF=mosey0 MAC_IF=awdl0 PEER_DELAY=2 python3 -u research/direct/observe.py --peer
 ```
 
-看到 `Paired RFCOMM ready` 后，在 12 秒内打开快速分享面板，保持到实验结束。也可在另一终端运行以下命令打开面板。它只预填测试文字，不选择接收人。结束后退出面板并确认手机 Wi-Fi 重连。
+看到 `Peer observation ready` 后，在 12 秒内打开快速分享面板，保持到实验结束。也可在另一终端运行以下命令打开面板。它只预填测试文字，不选择接收人。结束后退出面板并确认手机 Wi-Fi 重连。
 
 ```sh
 .build/adb/platform-tools/adb -d shell am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT MyTrans-Test -p com.samsung.android.app.sharelive
 ```
+
+`WIFI_POLICY=observe` 为默认值，记录原网络有没有丢失。用 `WIFI_POLICY=hold` 在分享前申请保留带互联网能力的 Wi-Fi。用 `WIFI_POLICY=aware` 测试独立发布服务时不要打开面板。如果目标接口没有出现或传输中断，测试命令会返回非零状态。`originalWifi=present` 只表示观测到原网络仍存在，不保证互联网可用。
 
 `PEER_DELAY` 控制拿到监听地址后的等待时间，默认 2 秒，范围 0 至 10 秒。`observe.py` 仅检查默认 IPv4 路径，接口字节计数和外网访问为独立的对照观测。
 

@@ -14,7 +14,7 @@ if [[ ${1:-} != --mac-only ]]; then
         sed 's/^package my.trans;/package my.trans.direct;/' "android/src/my/trans/$src.java" > "$out/java/$src.java"
     done
     aapt2 link -I "$platform" --manifest research/direct/AndroidManifest.xml -o "$out/direct.apk"
-    javac -source 8 -target 8 -bootclasspath "$platform:$tools/core-lambda-stubs.jar" -d "$out/classes" "$out"/java/*.java research/direct/{Runner,Reverse}.java
+    javac -source 8 -target 8 -bootclasspath "$platform:$tools/core-lambda-stubs.jar" -d "$out/classes" "$out"/java/*.java research/direct/{Runner,Reverse,PeerExperiment}.java
     d8 --lib "$platform" --min-api 33 --output "$out" "$out"/classes/my/trans/direct/*.class
     (cd "$out" && zip -q direct.apk classes.dex)
     key="$HOME/Library/Application Support/MyTrans/signing"

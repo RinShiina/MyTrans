@@ -387,6 +387,10 @@ bt.onReady = { _ in
 }
 bt.onEnd = { why in stop("Bluetooth closed: " + why) }
 bt.onFrame = { type, data in
+  if peerMode && type == 20 && data.isEmpty {
+    log("Peer observation ready")
+    return
+  }
   if safe {
     if type == 17 && fallback && data == Data(SHA256.hash(data: fallbackSample)) {
       stop("32 KiB Bluetooth SHA256 OK with no Wi-Fi change", ok: true)

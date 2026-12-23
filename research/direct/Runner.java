@@ -96,8 +96,12 @@ public class Runner extends Instrumentation {
             report.putBoolean("removed", true);
             code = 0;
           } else if (control.type == 19) {
-            stage = "peer interface";
-            try (Fast link = new Fast()) {
+            stage = "Wi-Fi policy";
+            try (PeerExperiment experiment = new PeerExperiment(getTargetContext(), report);
+                Fast link = new Fast()) {
+              experiment.start(getTargetContext(), args.getString("policy", "observe"));
+              stage = "peer interface";
+              control.frame(20, new byte[0]);
               byte[] offer = peerOffer(link, args.getString("peerInterface"));
               control.frame(14, offer);
               serve(control, link);
